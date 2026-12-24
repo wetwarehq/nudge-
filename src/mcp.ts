@@ -193,18 +193,22 @@ export async function handleMcpRequest(request: Request, invoke: ToolInvocation)
   const requestedMethodHeader = request.headers.get("Mcp-Method");
   const requestedNameHeader = request.headers.get("Mcp-Name");
   const fallbackVersion = MCP_PROTOCOL_VERSIONS[0];
-  let text: string;
+  const contentLength = request.headers.get("Content-Length");
+  if (contentLength && /^\d+$/u.test(contentLength) && Number(contentLength) > 16_384) {
+    return jsonResponse(rpcError(null, -32600, "Request exceeds the 16 KB limit."), 413, requestedVersion ?? fallbackVersion, requestedMethodHeader);
+  }
+  let bytes: Uint8Array | null;
   try {
-    text = await request.text();
+    bytes = await readBodyWithLimit(request, 16_384);
   } catch {
     return jsonResponse(rpcError(null, -32700, "Could not read the JSON-RPC request body."), 200, requestedVersion ?? fallbackVersion, requestedMethodHeader);
   }
-  if (new TextEncoder().encode(text).byteLength > 16_384) {
-    return jsonResponse(rpcError(null, -32600, "Request exceeds the 16 KB limit."), 200, requestedVersion ?? fallbackVersion, requestedMethodHeader);
+  if (!bytes) {
+    return jsonResponse(rpcError(null, -32600, "Request exceeds the 16 KB limit."), 413, requestedVersion ?? fallbackVersion, requestedMethodHeader);
   }
   let body: unknown;
   try {
-    body = JSON.parse(text) as unknown;
+    body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
   } catch {
     return jsonResponse(rpcError(null, -32700, "Request body must be valid JSON."), 200, requestedVersion ?? fallbackVersion, requestedMethodHeader);
   }
@@ -360,6 +364,30 @@ function emptyResponse(status: number, protocolVersion: string, method: string):
 
 function rpcError(id: JsonRpcId, code: number, message: string) {
   return { jsonrpc: "2.0", id, error: { code, message } };
+}
+
+async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Uint8Array | null> {
+  if (!request.body) return new Uint8Array();
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    length += value.byteLength;
+    if (length > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
 }
 
 function isJsonRpcId(value: unknown): value is string | number {

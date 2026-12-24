@@ -59,18 +59,55 @@ app.use("*", async (c, next) => {
   c.header("Permissions-Policy", "geolocation=(self), notifications=(self)");
 });
 
-app.get(`${BASE}`, (c) =>
-  c.html(
+app.get(`${BASE}`, (c) => {
+  const representation = indexRepresentation(c.req.header("Accept"));
+  const varyHeaders = { "Vary": "Accept" };
+  if (representation === "json") {
+    return c.json({
+      name: "Nudge",
+      description: "An agentic reminder room for Linear todos.",
+      docs: `${BASE}/llms.txt`,
+      openapi: `${BASE}/openapi.json`,
+      x402: `${BASE}/.well-known/x402`,
+      mcp: `${BASE}/mcp`,
+      routes: [
+        { method: "POST", path: `${BASE}/rooms`, paid: true },
+        { method: "POST", path: `${BASE}/rooms/{id}/renew`, paid: true },
+        { method: "GET", path: `${BASE}/rooms/{id}`, auth: "bearer" },
+        { method: "POST", path: `${BASE}/rooms/{id}/sync`, auth: "bearer" },
+        { method: "POST", path: `${BASE}/rooms/{id}/nudge`, auth: "bearer" },
+        { method: "GET", path: `${BASE}/rooms/{id}/log`, auth: "bearer" },
+        { method: "PATCH", path: `${BASE}/rooms/{id}`, auth: "bearer" },
+        { method: "DELETE", path: `${BASE}/rooms/{id}`, auth: "bearer" },
+        { method: "POST", path: `${BASE}/mcp`, auth: "bearer for tools/call" },
+        { method: "GET", path: `${BASE}/tools` },
+        { method: "POST", path: `${BASE}/tools/{name}`, auth: "bearer" },
+        { method: "GET", path: `${BASE}/r/{id}` },
+        { method: "GET", path: `${BASE}/r/{id}/ice`, auth: "join token" },
+        { method: "GET", path: `${BASE}/r/{id}/ws`, auth: "join token" },
+        { method: "POST", path: `${BASE}/r/{id}/push`, auth: "join token" },
+        { method: "DELETE", path: `${BASE}/r/{id}/push`, auth: "join token" },
+      ],
+    }, 200, varyHeaders);
+  }
+  if (representation === "markdown") {
+    return c.text(LLMS_COMPACT, 200, {
+      ...varyHeaders,
+      "Content-Type": "text/markdown; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    });
+  }
+  return c.html(
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#fff"><title>Nudge</title><style>${landingCss}</style></head><body><main><div class="mark" aria-hidden="true">n</div><h1>Nudge</h1><p class="intro">A quiet reminder room for your Linear work.</p><p>Connect a Linear workspace, then invite up to four phones. Your phones can nudge you when a task is due or when you are near its place.</p><a class="button" href="${BASE}/llms.txt">Read the agent guide</a><footer>Agentic reminders · <a href="${BASE}/llms.txt">llms.txt</a></footer></main></body></html>`,
     200,
-    publicHtmlHeaders,
-  ),
-);
+    { ...publicHtmlHeaders, ...varyHeaders },
+  );
+});
 
 app.get(`${BASE}/`, (c) => c.redirect(BASE, 308));
 
 app.get(`${BASE}/llms.txt`, (c) =>
-  c.text(LLMS, 200, {
+  c.text(LLMS_COMPACT, 200, {
     "Content-Type": "text/markdown; charset=utf-8",
     "Cache-Control": "public, max-age=300",
     "X-Content-Type-Options": "nosniff",
@@ -504,6 +541,26 @@ function validTimezone(value: unknown): value is string {
   } catch {
     return false;
   }
+}
+
+function indexRepresentation(accept: string | undefined): "html" | "json" | "markdown" {
+  if (!accept?.trim()) return "markdown";
+  const quality = (mediaType: string): number => {
+    let best = 0;
+    for (const entry of accept.split(",")) {
+      const [type, ...parameters] = entry.trim().toLowerCase().split(";");
+      if (type !== mediaType) continue;
+      const q = parameters.find((parameter) => parameter.trim().startsWith("q="));
+      const value = q ? Number(q.trim().slice(2)) : 1;
+      if (Number.isFinite(value) && value >= 0 && value <= 1) best = Math.max(best, value);
+    }
+    return best;
+  };
+  const htmlQuality = quality("text/html");
+  const jsonQuality = quality("application/json");
+  if (htmlQuality > 0 && htmlQuality >= jsonQuality) return "html";
+  if (jsonQuality > 0) return "json";
+  return "markdown";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

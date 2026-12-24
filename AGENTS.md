@@ -14,7 +14,8 @@ Nudge is a Cloudflare Worker at `/nudge`, built with pnpm, strict TypeScript ESM
 - Phone invite tokens belong in the URL fragment until the PWA stores them locally. Do not render or log them.
 - Store only the latest phone environment; never create a location history. Do not send coordinates to OpenRouter.
 - Validate user input before any payment middleware. Keep phone and agent routes rate-limited.
-- Room creation and renewal are x402 HTTP-only; stateless MCP and `/tools` expose only the six bearer-authenticated agent operations.
+- Room creation and renewal are x402 HTTP-only; stateless MCP and `/tools` expose only the seven bearer-authenticated agent operations.
+- Linear is optional. Agent todo input is strict, capped at 500 unique IDs, and stored in its own namespaced source; keep the merged DAG as the matching surface.
 - Rooms use per-room SQLite Durable Objects and expire after the paid term. Expiry wipes room state; deletion closes sockets and wipes state.
 - `buildDag`, `readySet`, `matchEnv`, and protocol validators stay pure and deterministic.
 
@@ -31,6 +32,6 @@ Run `pnpm exec wrangler deploy --dry-run --outdir /tmp/nudge-dry` before release
 
 - Discovery: `GET /nudge` (HTML for browsers, JSON by Accept, Markdown default), `/nudge/llms.txt`, `/nudge/openapi.json`, and `/nudge/.well-known/x402`.
 - Paid: `POST /nudge/rooms` and `POST /nudge/rooms/:id/renew`.
-- Agent: `GET|PATCH|DELETE /nudge/rooms/:id`, `POST /nudge/rooms/:id/{sync,nudge}`, and `GET /nudge/rooms/:id/log`.
-- MCP/tools: `POST /nudge/mcp`, `GET /nudge/tools`, and `POST /nudge/tools/:name`; tools use the agent bearer key and share HTTP handlers.
+- Agent: `GET|PATCH|DELETE /nudge/rooms/:id`, `POST /nudge/rooms/:id/{sync,nudge}`, `PUT /nudge/rooms/:id/todos`, and `GET /nudge/rooms/:id/log`.
+- MCP/tools: `POST /nudge/mcp`, `GET /nudge/tools`, and `POST /nudge/tools/:name`; tools include `set_todos`, use the agent bearer key and share HTTP handlers.
 - Phone: `GET /nudge/r/:id` PWA, `GET /nudge/r/:id/ice`, `GET /nudge/r/:id/ws`, and `POST|DELETE /nudge/r/:id/push` with the room join token.

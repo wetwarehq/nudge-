@@ -287,7 +287,11 @@ if (root) {
     }
   });
   document.querySelector<HTMLButtonElement>("#clear")?.addEventListener("click", () => {
-    clearedAt = Date.now();
+    const currentNudges = JSON.parse(localStorage.getItem(feedKey) ?? "[]") as Array<{ ts: number }>;
+    clearedAt = currentNudges.reduce(
+      (latest, nudge) => Number.isFinite(nudge.ts) ? Math.max(latest, nudge.ts) : latest,
+      clearedAt,
+    );
     localStorage.setItem(clearedAtKey, String(clearedAt));
     localStorage.removeItem(feedKey);
     seen.clear();

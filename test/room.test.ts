@@ -176,40 +176,43 @@ describe("room Durable Object", () => {
 
   it("discards a Linear result when a PATCH changes the config during the fetch", async () => {
     const { stub } = await addRoom();
-    let resolveLinear!: (response: Response) => void;
+    let releaseLinear!: () => void;
     let markStarted!: () => void;
     const linearStarted = new Promise<void>((resolve) => {
       markStarted = resolve;
     });
-    const linearResponse = new Promise<Response>((resolve) => {
-      resolveLinear = resolve;
+    const linearGate = new Promise<void>((resolve) => {
+      releaseLinear = resolve;
     });
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? new URL(input) : new URL(input instanceof URL ? input : input.url);
       if (url.hostname === "api.linear.app") {
         markStarted();
-        return linearResponse;
+        await linearGate;
+        return new Response(JSON.stringify({
+          data: { issues: { nodes: [issue()], pageInfo: { hasNextPage: false, endCursor: null } } },
+        }), { status: 200 });
       }
       return new Response(null, { status: 500 });
     });
 
-    const syncPromise = stub.fetch(new Request("https://room/sync", { method: "POST" }));
-    await linearStarted;
-    const patched = await stub.fetch(new Request("https://room/room", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ linear: { label: "Changed" } }),
-    }));
-    expect(patched.status).toBe(200);
-
-    resolveLinear(new Response(JSON.stringify({
-      data: { issues: { nodes: [issue()], pageInfo: { hasNextPage: false, endCursor: null } } },
-    }), { status: 200 }));
-    const sync = await syncPromise;
-    expect(sync.status).toBe(409);
-
-    const status = await stub.fetch(new Request("https://room/status"));
-    expect((await status.json() as { todosCount: number }).todosCount).toBe(0);
+    const result = await runInDurableObject(stub, async (instance) => {
+      const syncPromise = instance.fetch(new Request("https://room/sync", { method: "POST" }));
+      await linearStarted;
+      const patched = await instance.fetch(new Request("https://room/room", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ linear: { label: "Changed" } }),
+      }));
+      releaseLinear();
+      const sync = await syncPromise;
+      const status = await instance.fetch(new Request("https://room/status"));
+      const statusBody = await status.json() as { todosCount: number };
+      return { patchStatus: patched.status, syncStatus: sync.status, todosCount: statusBody.todosCount };
+    });
+    expect(result.patchStatus).toBe(200);
+    expect(result.syncStatus).toBe(409);
+    expect(result.todosCount).toBe(0);
   });
 
   it("does not consume the nudge cooldown when there is no delivery target", async () => {

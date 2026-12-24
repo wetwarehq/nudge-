@@ -128,16 +128,18 @@ describe("Linear sync", () => {
       label: "Field",
     });
 
-    let page = 0;
+    let requestCount = 0;
+    const cursors: Array<string | null> = [];
     const truncated = await syncLinear(
       "linear-test-key",
       config,
       async (_input, init) => {
-        const variables = JSON.parse(String(init?.body)) as { after: string | null };
-        page = variables.after ? Number(variables.after) : 0;
-        const pageNumber = page + 1;
+        const request = JSON.parse(String(init?.body)) as { variables: { after: string | null } };
+        const variables = request.variables;
+        cursors.push(variables.after);
+        const pageNumber = ++requestCount;
         const nodes = Array.from({ length: 100 }, (_, index) => {
-          const issueNumber = (page * 100) + index + 1;
+          const issueNumber = ((pageNumber - 1) * 100) + index + 1;
           return issue(`issue-${issueNumber}`, {
             identifier: `ENG-${issueNumber}`,
             title: `Issue ${issueNumber}`,
@@ -153,6 +155,8 @@ describe("Linear sync", () => {
         }), { status: 200 });
       },
     );
+    expect(requestCount).toBe(5);
+    expect(cursors).toEqual([null, "1", "2", "3", "4"]);
     expect(truncated.todos).toHaveLength(500);
     expect(truncated.warnings).toContain("linear_truncated");
   });

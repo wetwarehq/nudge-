@@ -13,13 +13,25 @@ type LinearIssue = {
   children: { nodes: Array<{ id: string; state: { type: string } }> };
   relations: { nodes: Array<{ type: string; relatedIssue: { id: string; state: { type: string } } }> };
   inverseRelations: { nodes: Array<{ type: string; issue: { id: string; state: { type: string } } }> };
-  team: { key: string };
-  project?: { id: string } | null;
-  labels: { nodes: Array<{ name: string }> };
 };
 
-const QUERY = `query NudgeIssues($after: String) {
-  issues(first: 100, after: $after, filter: { state: { type: { nin: ["completed", "canceled"] } } }) {
+function queryFor(config: LinearConfig): string {
+  const variables = ["$after: String"];
+  const filters = ['state: { type: { nin: ["completed", "canceled"] } }'];
+  if (config.teamKey) {
+    variables.push("$teamKey: String!");
+    filters.push("team: { key: { eq: $teamKey } }");
+  }
+  if (config.projectId) {
+    variables.push("$projectId: String!");
+    filters.push("project: { id: { eq: $projectId } }");
+  }
+  if (config.label) {
+    variables.push("$label: String!");
+    filters.push("labels: { name: { eqIgnoreCase: $label } }");
+  }
+  return `query NudgeIssues(${variables.join(", ")}) {
+  issues(first: 100, after: $after, filter: { ${filters.join(", ")} }) {
     nodes {
       id identifier title url dueDate description
       state { type }
@@ -27,13 +39,11 @@ const QUERY = `query NudgeIssues($after: String) {
       children { nodes { id state { type } } }
       relations { nodes { type relatedIssue { id state { type } } } }
       inverseRelations { nodes { type issue { id state { type } } } }
-      team { key }
-      project { id }
-      labels { nodes { name } }
     }
     pageInfo { hasNextPage endCursor }
   }
 }`;
+}
 
 function placeFromDescription(description: string | null | undefined): Todo["place"] {
   const match = description?.match(/📍\s*(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)(?:\s+(\d{1,5})\s*m)?/u);
@@ -42,15 +52,6 @@ function placeFromDescription(description: string | null | undefined): Todo["pla
   const lng = Number(match[2]);
   if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return undefined;
   return { lat, lng, ...(match[3] ? { radiusM: Number(match[3]) } : {}) };
-}
-
-function matchesFilters(issue: LinearIssue, config: LinearConfig): boolean {
-  if (config.teamKey && issue.team.key !== config.teamKey) return false;
-  if (config.projectId && issue.project?.id !== config.projectId) return false;
-  if (config.label && !issue.labels.nodes.some((label) => label.name.toLowerCase() === config.label!.toLowerCase())) {
-    return false;
-  }
-  return true;
 }
 
 function isDoneState(type: string): boolean {
@@ -63,12 +64,20 @@ export async function syncLinear(
   fetcher: typeof fetch = fetch,
 ): Promise<{ todos: Todo[]; warnings: string[] }> {
   const issues: LinearIssue[] = [];
+  const query = queryFor(config);
   let after: string | null = null;
+  let truncated = false;
   do {
+    const variables = {
+      after,
+      ...(config.teamKey ? { teamKey: config.teamKey } : {}),
+      ...(config.projectId ? { projectId: config.projectId } : {}),
+      ...(config.label ? { label: config.label } : {}),
+    };
     const response = await fetcher("https://api.linear.app/graphql", {
       method: "POST",
       headers: { Authorization: apiKey, "Content-Type": "application/json" },
-      body: JSON.stringify({ query: QUERY, variables: { after } }),
+      body: JSON.stringify({ query, variables }),
     });
     if (response.status === 401) throw new LinearUnauthorizedError();
     if (!response.ok) throw new Error(`linear_http_${response.status}`);
@@ -79,14 +88,16 @@ export async function syncLinear(
     if (payload.errors?.length) throw new Error("linear_graphql_error");
     const page = payload.data?.issues;
     if (!page) throw new Error("linear_invalid_response");
-    issues.push(...(page.nodes ?? []).filter((issue) => !["completed", "canceled"].includes(issue.state.type)));
+    const nodes = (page.nodes ?? []).filter((issue) => !isDoneState(issue.state.type));
+    const remaining = 500 - issues.length;
+    issues.push(...nodes.slice(0, remaining));
+    if (nodes.length > remaining || (issues.length >= 500 && page.pageInfo?.hasNextPage)) truncated = true;
     if (issues.length >= 500 || !page.pageInfo?.hasNextPage) break;
     after = page.pageInfo.endCursor;
   } while (after);
 
-  const selected = issues.filter((issue) => matchesFilters(issue, config));
-  const selectedIds = new Set(selected.map((issue) => issue.id));
-  const todos: Todo[] = selected.map((issue) => {
+  const selectedIds = new Set(issues.map((issue) => issue.id));
+  const todos: Todo[] = issues.map((issue) => {
     const dependencies = new Set<string>();
     for (const relation of issue.inverseRelations.nodes) {
       if (relation.type.toLowerCase() === "blocks") {
@@ -116,7 +127,10 @@ export async function syncLinear(
     };
   });
   const dag = buildDag(todos);
-  return { todos: dag.todos, warnings: dag.warnings };
+  return {
+    todos: dag.todos,
+    warnings: [...dag.warnings, ...(truncated ? ["linear_truncated"] : [])],
+  };
 }
 
 export class LinearUnauthorizedError extends Error {

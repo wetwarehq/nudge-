@@ -106,6 +106,57 @@ describe("Linear sync", () => {
     expect(readySet(result.todos).map((todo) => todo.id)).toEqual(["closed"]);
   });
 
+  it("sends configured filters to Linear and warns when the 500-issue cap truncates results", async () => {
+    const requests: Array<{ query: string; variables: Record<string, unknown> }> = [];
+    await syncLinear(
+      "linear-test-key",
+      config,
+      async (_input, init) => {
+        requests.push(JSON.parse(String(init?.body)) as typeof requests[number]);
+        return new Response(JSON.stringify({
+          data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
+        }), { status: 200 });
+      },
+    );
+    expect(requests[0]?.query).toContain("team: { key: { eq: $teamKey } }");
+    expect(requests[0]?.query).toContain("project: { id: { eq: $projectId } }");
+    expect(requests[0]?.query).toContain("labels: { name: { eqIgnoreCase: $label } }");
+    expect(requests[0]?.variables).toMatchObject({
+      after: null,
+      teamKey: "ENG",
+      projectId: "project-1",
+      label: "Field",
+    });
+
+    let page = 0;
+    const truncated = await syncLinear(
+      "linear-test-key",
+      config,
+      async (_input, init) => {
+        const variables = JSON.parse(String(init?.body)) as { after: string | null };
+        page = variables.after ? Number(variables.after) : 0;
+        const pageNumber = page + 1;
+        const nodes = Array.from({ length: 100 }, (_, index) => {
+          const issueNumber = (page * 100) + index + 1;
+          return issue(`issue-${issueNumber}`, {
+            identifier: `ENG-${issueNumber}`,
+            title: `Issue ${issueNumber}`,
+          });
+        });
+        return new Response(JSON.stringify({
+          data: {
+            issues: {
+              nodes,
+              pageInfo: { hasNextPage: pageNumber < 6, endCursor: String(pageNumber) },
+            },
+          },
+        }), { status: 200 });
+      },
+    );
+    expect(truncated.todos).toHaveLength(500);
+    expect(truncated.warnings).toContain("linear_truncated");
+  });
+
   it("keeps 401 distinct so the room can retain the last successful todo snapshot", async () => {
     await expect(syncLinear("bad", config, async () => new Response(null, { status: 401 }))).rejects.toBeInstanceOf(
       LinearUnauthorizedError,

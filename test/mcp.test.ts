@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { handleMcpRequest, MCP_PROTOCOL_VERSIONS } from "../src/mcp";
+import { handleMcpRequest, MCP_PROTOCOL_VERSIONS, validateToolArguments } from "../src/mcp";
 
 const endpoint = "https://getwetware.xyz/nudge/mcp";
 const invoke = vi.fn(async () => ({ status: 200, body: { ok: true } }));
@@ -15,11 +15,11 @@ function request(body: unknown, headers: HeadersInit = {}): Request {
 }
 
 describe("stateless MCP protocol", () => {
-  it("rejects oversized declared and streamed bodies with 413", async () => {
+  it("rejects bodies over 1 MiB before or while reading with 413", async () => {
     const declared = await handleMcpRequest(
       new Request(endpoint, {
         method: "POST",
-        headers: { "Content-Length": "16385" },
+        headers: { "Content-Length": "1048577" },
         body: "{}",
       }),
       invoke,
@@ -28,7 +28,7 @@ describe("stateless MCP protocol", () => {
 
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(new Uint8Array(16_385));
+        controller.enqueue(new Uint8Array(1_048_577));
         controller.close();
       },
     });
@@ -39,6 +39,10 @@ describe("stateless MCP protocol", () => {
     expect(streamed.status).toBe(413);
   });
 
+  it("accepts a Linear detach through update_room", () => {
+    expect(validateToolArguments("update_room", { roomId: "A".repeat(22), linear: null })).toBeNull();
+  });
+
   it("accepts params metadata and implements server discovery", async () => {
     const listed = await handleMcpRequest(request({
       jsonrpc: "2.0",
@@ -46,7 +50,11 @@ describe("stateless MCP protocol", () => {
       method: "tools/list",
       params: { _meta: { progressToken: "p1" } },
     }), invoke);
-    expect((await listed.json() as { result: { tools: unknown[] } }).result.tools).toHaveLength(6);
+    const result = (await listed.json() as {
+      result: { resultType: string; tools: unknown[]; ttlMs: number; cacheScope: string };
+    }).result;
+    expect(result).toMatchObject({ resultType: "complete", ttlMs: 3_600_000, cacheScope: "public" });
+    expect(result.tools).toHaveLength(7);
 
     const discovered = await handleMcpRequest(request({
       jsonrpc: "2.0",

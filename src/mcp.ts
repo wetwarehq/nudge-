@@ -1,3 +1,5 @@
+import { AGENT_TODO_SCHEMA, parseAgentTodos } from "../shared/agent-todos";
+
 export const MCP_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"] as const;
 export const MCP_INSTRUCTIONS =
   "Nudge reminder-room tools require Authorization: Bearer <agentKey>. Room creation and renewal are HTTP-only x402 operations; no paid tools are exposed.";
@@ -44,8 +46,8 @@ export const MCP_TOOLS = [
   },
   {
     name: "sync_room",
-    title: "Sync Linear",
-    description: "Fetch the latest Linear issues and update this room's todo snapshot.",
+    title: "Sync todos",
+    description: "Recompute agent todos or sync the latest Linear issues into this room.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -53,6 +55,21 @@ export const MCP_TOOLS = [
       properties: { roomId: roomIdProperty },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  {
+    name: "set_todos",
+    title: "Set agent todos",
+    description: "Replace all agent-supplied todos in one composed bulk operation.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["roomId", "todos"],
+      properties: {
+        roomId: roomIdProperty,
+        todos: { type: "array", maxItems: 500, items: AGENT_TODO_SCHEMA },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "send_nudge",
@@ -88,7 +105,7 @@ export const MCP_TOOLS = [
   {
     name: "update_room",
     title: "Update room settings",
-    description: "Update the room timezone and/or Linear key or filters.",
+    description: "Update the room timezone or Linear settings, including detaching Linear.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -97,7 +114,7 @@ export const MCP_TOOLS = [
         roomId: roomIdProperty,
         timezone: { type: "string", minLength: 1, maxLength: 80 },
         linear: {
-          type: "object",
+          type: ["object", "null"],
           additionalProperties: false,
           minProperties: 1,
           properties: {
@@ -157,27 +174,32 @@ export function validateToolArguments(name: string, value: unknown): string | nu
     (typeof value.limit !== "number" || !Number.isInteger(value.limit) || value.limit < 1 || value.limit > 25)) {
     return "limit must be an integer between 1 and 25.";
   }
+  if (name === "set_todos" && !parseAgentTodos(value.todos)) {
+    return "todos must be a valid array of at most 500 agent todos.";
+  }
   if (name === "update_room") {
     if (value.timezone !== undefined && !validTimezone(value.timezone)) {
       return "timezone must be a valid IANA timezone.";
     }
     if (value.linear !== undefined) {
-      if (!isRecord(value.linear) || Object.keys(value.linear).length === 0) {
-        return "linear must be a non-empty object.";
-      }
-      if (Object.keys(value.linear).some((key) => !["apiKey", "teamKey", "projectId", "label"].includes(key))) {
-        return "linear contains an unsupported field.";
-      }
-      if (
-        value.linear.apiKey !== undefined &&
-        (typeof value.linear.apiKey !== "string" || value.linear.apiKey.length < 1 || value.linear.apiKey.length > 4096)
-      ) {
-        return "linear.apiKey must contain between 1 and 4096 characters.";
-      }
-      for (const key of ["teamKey", "projectId", "label"] as const) {
-        const field = value.linear[key];
-        if (field !== undefined && field !== null && (typeof field !== "string" || field.length > 200)) {
-          return `linear.${key} must be a string of at most 200 characters or null.`;
+      if (value.linear !== null) {
+        if (!isRecord(value.linear) || Object.keys(value.linear).length === 0) {
+          return "linear must be null or a non-empty object.";
+        }
+        if (Object.keys(value.linear).some((key) => !["apiKey", "teamKey", "projectId", "label"].includes(key))) {
+          return "linear contains an unsupported field.";
+        }
+        if (
+          value.linear.apiKey !== undefined &&
+          (typeof value.linear.apiKey !== "string" || value.linear.apiKey.length < 1 || value.linear.apiKey.length > 4096)
+        ) {
+          return "linear.apiKey must contain between 1 and 4096 characters.";
+        }
+        for (const key of ["teamKey", "projectId", "label"] as const) {
+          const field = value.linear[key];
+          if (field !== undefined && field !== null && (typeof field !== "string" || field.length > 200)) {
+            return `linear.${key} must be a string of at most 200 characters or null.`;
+          }
         }
       }
     }
@@ -194,17 +216,17 @@ export async function handleMcpRequest(request: Request, invoke: ToolInvocation)
   const requestedNameHeader = request.headers.get("Mcp-Name");
   const fallbackVersion = MCP_PROTOCOL_VERSIONS[0];
   const contentLength = request.headers.get("Content-Length");
-  if (contentLength && /^\d+$/u.test(contentLength) && Number(contentLength) > 16_384) {
-    return jsonResponse(rpcError(null, -32600, "Request exceeds the 16 KB limit."), 413, requestedVersion ?? fallbackVersion, requestedMethodHeader);
+  if (contentLength && /^\d+$/u.test(contentLength) && Number(contentLength) > 1_048_576) {
+    return jsonResponse(rpcError(null, -32600, "Request exceeds the 1 MiB limit."), 413, requestedVersion ?? fallbackVersion, requestedMethodHeader);
   }
   let bytes: Uint8Array | null;
   try {
-    bytes = await readBodyWithLimit(request, 16_384);
+    bytes = await readBodyWithLimit(request, 1_048_576);
   } catch {
     return jsonResponse(rpcError(null, -32700, "Could not read the JSON-RPC request body."), 200, requestedVersion ?? fallbackVersion, requestedMethodHeader);
   }
   if (!bytes) {
-    return jsonResponse(rpcError(null, -32600, "Request exceeds the 16 KB limit."), 413, requestedVersion ?? fallbackVersion, requestedMethodHeader);
+    return jsonResponse(rpcError(null, -32600, "Request exceeds the 1 MiB limit."), 413, requestedVersion ?? fallbackVersion, requestedMethodHeader);
   }
   let body: unknown;
   try {
@@ -311,7 +333,11 @@ export async function handleMcpRequest(request: Request, invoke: ToolInvocation)
     if (Object.keys(params).length > 0) {
       return jsonResponse(rpcError(rpcId, -32602, "tools/list does not accept parameters."), 200, protocolVersion, method);
     }
-    return jsonResponse({ jsonrpc: "2.0", id: rpcId, result: { tools: MCP_TOOLS } }, 200, protocolVersion, method);
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id: rpcId,
+      result: { resultType: "complete", tools: MCP_TOOLS, ttlMs: 3_600_000, cacheScope: "public" },
+    }, 200, protocolVersion, method);
   }
   if (method === "tools/call") {
     if (

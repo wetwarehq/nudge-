@@ -277,6 +277,8 @@ if (root) {
           } else {
             message.textContent = "Location is unavailable. Time-based reminders will still arrive.";
           }
+        }, () => {
+          message.textContent = "Room connected. Location is checked only while this page is visible.";
         });
       } catch {
         message.textContent = "Location is unavailable. Time-based reminders will still arrive.";

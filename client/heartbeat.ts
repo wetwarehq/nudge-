@@ -15,15 +15,21 @@ export type HeartbeatController = {
 export function startHeartbeat(
   onHeartbeat: (heartbeat: Heartbeat) => boolean,
   onError: (error: GeolocationPositionError) => void = () => undefined,
+  onRecover: () => void = () => undefined,
 ): HeartbeatController {
   if (!navigator.geolocation) throw new Error("unsupported");
   let lastSentAt = 0;
   let latestHeartbeat: Heartbeat | null = null;
+  let recovering = false;
   const sendLatest = (): void => {
     if (!latestHeartbeat || document.visibilityState !== "visible") return;
     if (onHeartbeat(latestHeartbeat)) {
       lastSentAt = Date.now();
       latestHeartbeat = null;
+      if (recovering) {
+        recovering = false;
+        onRecover();
+      }
     }
   };
   const watchId = navigator.geolocation.watchPosition(
@@ -39,7 +45,11 @@ export function startHeartbeat(
       };
       sendLatest();
     },
-    onError,
+    (error) => {
+      recovering = true;
+      latestHeartbeat = null;
+      onError(error);
+    },
     { enableHighAccuracy: false, maximumAge: 30_000, timeout: 20_000 },
   );
   const visibility = (): void => {

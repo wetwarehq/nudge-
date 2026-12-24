@@ -23,7 +23,7 @@ function queryFor(config: LinearConfig): string {
     filters.push("team: { key: { eq: $teamKey } }");
   }
   if (config.projectId) {
-    variables.push("$projectId: String!");
+    variables.push("$projectId: ID!");
     filters.push("project: { id: { eq: $projectId } }");
   }
   if (config.label) {

@@ -119,6 +119,9 @@ describe("Linear sync", () => {
       },
     );
     expect(requests[0]?.query).toContain("team: { key: { eq: $teamKey } }");
+    expect(requests[0]?.query).toContain("$teamKey: String!");
+    expect(requests[0]?.query).toContain("$projectId: ID!");
+    expect(requests[0]?.query).toContain("$label: String!");
     expect(requests[0]?.query).toContain("project: { id: { eq: $projectId } }");
     expect(requests[0]?.query).toContain("labels: { name: { eqIgnoreCase: $label } }");
     expect(requests[0]?.variables).toMatchObject({

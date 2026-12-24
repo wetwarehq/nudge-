@@ -12,11 +12,11 @@ Public service base: `https://getwetware.xyz/nudge`
 - The phone PWA sends at most one location heartbeat per minute while visible. The latest environment replaces the previous one; Nudge does not keep a location history. Time reminders continue if location is denied.
 - The current todo snapshot, nudge log (last 200), phone presence and push subscriptions live in a per-room SQLite Durable Object. Room expiry wipes its state.
 - Linear API keys are encrypted with AES-GCM using a key derived from `SESSION_SECRET`. Only a distance in metres—not coordinates—is sent to OpenRouter. If the model is unavailable, a deterministic local reminder is used.
-- WebSocket messages provide realtime updates, WebRTC relays between joined phones, and Web Push is used when no phone socket is open. iPhone push requires adding the PWA to the Home Screen.
+- WebSockets carry server updates; optional WebRTC data channels carry presence only (no location or nudges). Web Push is used when no phone socket is open. iPhone push requires adding the PWA to the Home Screen.
 
 ## Agent API
 
-Read [`/nudge/llms.txt`](https://getwetware.xyz/nudge/llms.txt) for the machine-readable contract. `GET /nudge/.well-known/x402` lists paid routes.
+Read [`/nudge/llms.txt`](https://getwetware.xyz/nudge/llms.txt) for the compact command sheet. `GET /nudge/openapi.json` publishes OpenAPI 3.1, and `GET /nudge/.well-known/x402` lists paid routes. `GET /nudge` returns the existing HTML landing page to browsers, JSON with `Accept: application/json`, and Markdown by default.
 
 Create a room with JSON:
 
@@ -33,7 +33,7 @@ Create a room with JSON:
 }
 ```
 
-Attach an x402 payment to `POST /nudge/rooms`. The request body is fully validated before payment middleware runs; invalid input returns `400` without settling payment. A successful response contains a secret `agentKey`, `roomId`, `joinUrl` with its join token in the URL fragment, and `expiresAt`. Keep the agent key private and share the phone invite only with intended devices.
+Attach an x402 payment to `POST /nudge/rooms`. The request body is validated before payment middleware runs; malformed JSON returns `400 invalid_json`, and invalid input returns `422` with a closed error code before settlement. Payment-required and paid-success responses use `Cache-Control: no-store`. A successful response contains a secret `agentKey`, `roomId`, `joinUrl` with its join token in the URL fragment, and `expiresAt`. Keep the agent key private and share the phone invite only with intended devices.
 
 Authenticated requests use `Authorization: Bearer <agentKey>`:
 
@@ -46,7 +46,9 @@ Authenticated requests use `Authorization: Bearer <agentKey>`:
 | `PATCH` | `/nudge/rooms/:id` | Update timezone and/or Linear key and filters |
 | `DELETE` | `/nudge/rooms/:id` | Wipe room state and close sockets |
 
-`POST /nudge/rooms/:id/renew` costs the same as room creation and does not require the agent key; anyone may pay to renew. Expired rooms return `410 Gone` on all routes except renewal.
+`POST /nudge/rooms/:id/renew` costs the same as room creation and does not require the agent key; anyone may pay to renew. Room creation and renewal are x402 HTTP-only. Expired rooms return `410 Gone` on all routes except renewal.
+
+`POST /nudge/mcp` provides stateless JSON-RPC MCP tools (`get_room`, `sync_room`, `send_nudge`, `get_log`, `update_room`, `delete_room`) using the same bearer key and handlers. `GET /nudge/tools` lists these tools; `POST /nudge/tools/:name` is the HTTP bridge. MCP does not expose paid room creation or renewal.
 
 Phone endpoints authenticate with the join token as `?k=`: `GET /nudge/r/:id/ice`, `GET /nudge/r/:id/ws`, and `POST`/`DELETE` `/nudge/r/:id/push`. The invite token stays in the initial fragment; the PWA stores it locally and removes it from the address bar.
 

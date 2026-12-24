@@ -520,4 +520,50 @@ const phoneCss = `:root{color-scheme:light;--ink:#151515;--muted:#747474;--line:
 
 const LLMS = `# Nudge\n\nNudge is an agentic reminder room for Linear todos. An agent buys a room with x402, links a Linear workspace, and shares a phone invite. Up to four phones can join.\n\n## Buy a room\n\nSend \`POST /nudge/rooms\` with JSON \`{ \"name\": \"...\", \"timezone\": \"America/Los_Angeles\", \"linear\": { \"apiKey\": \"...\", \"teamKey\": \"...\", \"projectId\": \"...\", \"label\": \"...\" } }\`. The room costs the configured \`ROOM_PRICE_USD\` (currently $0.25 USDC) for \`ROOM_DAYS\` days (currently 30). Exact x402 is accepted on configured EVM and Solana networks. Validate the body before attaching payment. The response contains a secret \`agentKey\`, \`roomId\`, expiry and a \`joinUrl\`; store the agent key securely and share the join URL only with the intended phones.\n\n## Link Linear and reminders\n\nThe supplied Linear API key is encrypted with AES-GCM using a key derived from \`SESSION_SECRET\`. Nudge periodically syncs open issues, dependencies, due dates and optional location markers. Add a line like \`📍 37.7749, -122.4194 200m\` to an issue description to enable proximity reminders. A task is ready after its open dependencies are complete. Cycles and unknown dependencies are reported as warnings. An invalid Linear key produces \`linear_unauthorized\` and keeps the last successful todo snapshot.\n\nNudge uses the configured language model to write a short friendly reminder. Only the task title, reason, due date and distance in metres are sent; exact coordinates are not sent to the model. If the model is unavailable, local fallback wording is used.\n\n## Join phones\n\nOpen the room invite on a phone and tap **Start**. Grant location and notification permissions. Up to four phone IDs may join a room. Location heartbeats are sent at most once per minute while the page is visible; current location replaces the previous one and no location history is kept. Time-based reminders work if location permission is denied. For iPhone notifications, install the PWA using **Add to Home Screen**.\n\nPhones use WebSocket for realtime updates and peer-to-peer WebRTC for optional phone-to-phone relaying. Push notifications are sent only when no phone socket is connected. Room invites carry a join token in the URL fragment; the phone app stores it in local storage and removes the fragment before network requests.\n\n## API\n\n- \`GET /nudge/rooms/:id\`: status, phone presence, ready todos, expiry and warnings.\n- \`POST /nudge/rooms/:id/sync\`: sync Linear.\n- \`POST /nudge/rooms/:id/nudge\`: send \`{ \"text\": \"...\", \"todoId\": \"optional\" }\` to phones.\n- \`GET /nudge/rooms/:id/log?limit=50\`: recent nudge log, newest first.\n- \`PATCH /nudge/rooms/:id\`: update timezone and/or Linear key or filters.\n- \`DELETE /nudge/rooms/:id\`: delete room state and connections.\n- \`POST /nudge/rooms/:id/renew\`: anyone may pay to extend a room by 30 days.\n- Phone API: \`GET /nudge/r/:id/ice?k=...\`, \`WS /nudge/r/:id/ws?k=...\`, and \`POST|DELETE /nudge/r/:id/push?k=...\`.\n- \`GET /nudge/.well-known/x402\`: machine-readable paid route manifest.\n\nAgent routes require \`Authorization: Bearer <agentKey>\`. Phone routes require the room join token \`k\`. Agent and phone routes are rate limited. Expired rooms return HTTP 410 except renewal.\n\n## Privacy and safety\n\nNudge stores a room name, timezone, encrypted Linear API key, hashed agent and join tokens, current todo snapshot, nudge log, phone presence and the latest heartbeat per phone. It does not keep a location timeline. Location is used only for a nearby match and is not sent to OpenRouter. Deleting a room wipes its state. Rooms expire after their paid period. Use synthetic or personal data only when authorized; do not share room links or agent keys publicly.\n\n## Configuration\n\nSet \`SESSION_SECRET\`, \`OPENROUTER_API_KEY\`, and \`VAPID_PRIVATE_KEY\` as Worker secrets. Optional \`TURN_KEY_ID\` and \`TURN_KEY_API_TOKEN\` enable Cloudflare TURN. The public VAPID key, payment addresses, model, room price/duration and VAPID subject are Wrangler vars.`;
 
+const LLMS_COMPACT = `# Nudge
+
+Agentic reminders for Linear todos. An agent buys a room with x402; up to four phones join its PWA. Server-side matching compares location/time heartbeats with ready todos.
+
+## Discovery and payment
+
+- \`GET /nudge\`: browsers requesting \`text/html\` get the landing page; \`application/json\` gets the index; Markdown is the default.
+- \`GET /nudge/openapi.json\`: OpenAPI 3.1. \`GET /nudge/llms.txt\`: this guide.
+- \`GET /nudge/.well-known/x402\`: paid routes. \`POST /nudge/rooms\` creates a 30-day room (default \`$0.25 USDC\`); \`POST /nudge/rooms/{id}/renew\` renews it. These are x402 HTTP-only; no paid MCP tools are exposed.
+- Malformed JSON returns \`400 invalid_json\`; invalid input returns \`422 invalid_body\`, \`invalid_timezone\`, or \`invalid_linear\` before payment. 402 and paid successes use \`Cache-Control: no-store\`.
+
+## Agent API
+
+Keep the returned \`agentKey\` private. Send \`Authorization: Bearer <agentKey>\`:
+
+- \`GET /nudge/rooms/{id}\`: status, presence, ready todos.
+- \`POST /nudge/rooms/{id}/sync\`: sync Linear.
+- \`POST /nudge/rooms/{id}/nudge\`: send \`{ "text": "...", "todoId": "optional" }\`.
+- \`GET /nudge/rooms/{id}/log?limit=10\`: recent nudges.
+- \`PATCH /nudge/rooms/{id}\`: update timezone or Linear settings.
+- \`DELETE /nudge/rooms/{id}\`: wipe the room.
+
+\`POST /nudge/mcp\` is stateless JSON-RPC MCP (2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26). \`GET /nudge/tools\` and \`POST /nudge/tools/{name}\` are the HTTP bridge. Tools: \`get_room\`, \`sync_room\`, \`send_nudge\`, \`get_log\`, \`update_room\`, \`delete_room\`; calls use the same bearer key.
+
+## Phones and privacy
+
+Open the invite at \`/nudge/r/{id}\`; its fragment join token is stored locally. Heartbeats are sent while visible; latest location replaces prior location. OpenRouter receives task context and distance, never coordinates. WebSocket carries updates; optional WebRTC data channels carry presence only. The server decides when to nudge.
+
+## Curl sheet
+
+\`\`\`sh
+# Unpaid create returns 402 with PAYMENT-REQUIRED; use an x402 client to attach PAYMENT-SIGNATURE.
+curl -i -X POST https://getwetware.xyz/nudge/rooms -H 'Content-Type: application/json' \\
+  -d '{"timezone":"UTC","linear":{"apiKey":"<LINEAR_API_KEY>"}}'
+export ROOM_ID='room-id' AGENT_KEY='agent-key'
+curl -H "Authorization: Bearer $AGENT_KEY" https://getwetware.xyz/nudge/rooms/$ROOM_ID
+curl -X POST -H "Authorization: Bearer $AGENT_KEY" https://getwetware.xyz/nudge/rooms/$ROOM_ID/sync
+curl -X POST -H "Authorization: Bearer $AGENT_KEY" -H 'Content-Type: application/json' \\
+  -d '{"text":"Take a short break"}' https://getwetware.xyz/nudge/rooms/$ROOM_ID/nudge
+curl -H "Authorization: Bearer $AGENT_KEY" 'https://getwetware.xyz/nudge/rooms/'"$ROOM_ID"'/log?limit=10'
+curl -X POST -H 'Content-Type: application/json' \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' https://getwetware.xyz/nudge/mcp
+\`\`\`
+
+Expired rooms return 410 except renewal. Never share agent keys or join links publicly.`;
+
 export default app;

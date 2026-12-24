@@ -1,3 +1,5 @@
+import { AGENT_TODO_SCHEMA } from "../shared/agent-todos";
+
 const jsonObject = {
   type: "object",
   additionalProperties: true,
@@ -117,7 +119,7 @@ export const openApiDocument = {
           name: "name",
           in: "path",
           required: true,
-          schema: { type: "string", enum: ["get_room", "sync_room", "send_nudge", "get_log", "update_room", "delete_room"] },
+          schema: { type: "string", enum: ["get_room", "sync_room", "set_todos", "send_nudge", "get_log", "update_room", "delete_room"] },
         }],
         requestBody: {
           required: true,
@@ -127,6 +129,7 @@ export const openApiDocument = {
                 anyOf: [
                   { $ref: "#/components/schemas/McpGetRoomArguments" },
                   { $ref: "#/components/schemas/McpSyncRoomArguments" },
+                  { $ref: "#/components/schemas/McpSetTodosArguments" },
                   { $ref: "#/components/schemas/McpSendNudgeArguments" },
                   { $ref: "#/components/schemas/McpGetLogArguments" },
                   { $ref: "#/components/schemas/McpUpdateRoomArguments" },
@@ -305,6 +308,26 @@ export const openApiDocument = {
         },
       },
     },
+    "/nudge/rooms/{id}/todos": {
+      put: {
+        operationId: "replaceAgentTodos",
+        summary: "Replace agent-supplied todos",
+        security: bearerSecurity,
+        parameters: [roomIdParameter],
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { $ref: "#/components/schemas/ReplaceAgentTodosRequest" } } },
+        },
+        responses: {
+          "200": { description: "Updated merged todo snapshot", content: { "application/json": { schema: jsonObject } } },
+          "401": errorResponse,
+          "404": errorResponse,
+          "410": errorResponse,
+          "413": errorResponse,
+          "422": errorResponse,
+        },
+      },
+    },
     "/nudge/rooms/{id}/nudge": {
       post: {
         operationId: "sendNudge",
@@ -446,7 +469,7 @@ export const openApiDocument = {
       CreateRoomRequest: {
         type: "object",
         additionalProperties: false,
-        required: ["timezone", "linear"],
+        required: ["timezone"],
         properties: {
           name: { type: "string", maxLength: 80 },
           timezone: { type: "string", minLength: 1, maxLength: 80 },
@@ -461,7 +484,20 @@ export const openApiDocument = {
               label: { type: "string", maxLength: 200 },
             },
           },
+          todos: { $ref: "#/components/schemas/AgentTodos" },
         },
+      },
+      AgentTodo: AGENT_TODO_SCHEMA,
+      AgentTodos: {
+        type: "array",
+        maxItems: 500,
+        items: { $ref: "#/components/schemas/AgentTodo" },
+      },
+      ReplaceAgentTodosRequest: {
+        type: "object",
+        additionalProperties: false,
+        required: ["todos"],
+        properties: { todos: { $ref: "#/components/schemas/AgentTodos" } },
       },
       SendNudgeRequest: {
         type: "object",
@@ -479,7 +515,7 @@ export const openApiDocument = {
         properties: {
           timezone: { type: "string", minLength: 1, maxLength: 80 },
           linear: {
-            type: "object",
+            type: ["object", "null"],
             additionalProperties: false,
             minProperties: 1,
             properties: {
@@ -548,11 +584,12 @@ export const openApiDocument = {
                   description: { type: "string" },
                 },
               },
-              name: { type: "string", enum: ["get_room", "sync_room", "send_nudge", "get_log", "update_room", "delete_room"] },
+              name: { type: "string", enum: ["get_room", "sync_room", "set_todos", "send_nudge", "get_log", "update_room", "delete_room"] },
               arguments: {
                 anyOf: [
                   { $ref: "#/components/schemas/McpGetRoomArguments" },
                   { $ref: "#/components/schemas/McpSyncRoomArguments" },
+                  { $ref: "#/components/schemas/McpSetTodosArguments" },
                   { $ref: "#/components/schemas/McpSendNudgeArguments" },
                   { $ref: "#/components/schemas/McpGetLogArguments" },
                   { $ref: "#/components/schemas/McpUpdateRoomArguments" },
@@ -574,6 +611,15 @@ export const openApiDocument = {
         additionalProperties: false,
         required: ["roomId"],
         properties: { roomId: { type: "string", pattern: "^[A-Za-z0-9_-]{22}$" } },
+      },
+      McpSetTodosArguments: {
+        type: "object",
+        additionalProperties: false,
+        required: ["roomId", "todos"],
+        properties: {
+          roomId: { type: "string", pattern: "^[A-Za-z0-9_-]{22}$" },
+          todos: { $ref: "#/components/schemas/AgentTodos" },
+        },
       },
       McpSendNudgeArguments: {
         type: "object",
@@ -602,7 +648,7 @@ export const openApiDocument = {
           roomId: { type: "string", pattern: "^[A-Za-z0-9_-]{22}$" },
           timezone: { type: "string", minLength: 1, maxLength: 80 },
           linear: {
-            type: "object",
+            type: ["object", "null"],
             additionalProperties: false,
             minProperties: 1,
             properties: {

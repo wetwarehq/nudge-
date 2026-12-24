@@ -1,5 +1,6 @@
 import { env } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { normalizeAgentTodos, type AgentTodoInput } from "../shared/agent-todos";
 import app from "../src/index";
 import { buildRoomRegistration } from "../src/create-room";
 import { encodeBase64Url } from "../src/crypto";
@@ -31,11 +32,45 @@ async function addRoom(now = Date.now()) {
   return { registration, stub };
 }
 
+async function addAgentRoom(todos: AgentTodoInput[] = []) {
+  const registration = await buildRoomRegistration(bindings, {
+    name: "Agent todo room",
+    timezone: "UTC",
+  });
+  const stub = bindings.ROOM.get(bindings.ROOM.idFromName(registration.room.id));
+  const response = await stub.fetch(new Request("https://room/init", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      room: registration.room,
+      agentTodos: normalizeAgentTodos(todos, registration.room.id),
+    }),
+  }));
+  expect(response.status).toBe(200);
+  return { registration, stub };
+}
+
 function json(body: unknown): RequestInit {
   return {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+  };
+}
+
+function linearIssueNode() {
+  return {
+    id: "issue-1",
+    identifier: "ENG-1",
+    title: "Linear issue",
+    url: "https://linear.app/acme/issue/ENG-1",
+    dueDate: null,
+    description: null,
+    state: { type: "started" },
+    parent: null,
+    children: { nodes: [] },
+    relations: { nodes: [] },
+    inverseRelations: { nodes: [] },
   };
 }
 
@@ -86,12 +121,13 @@ describe("Nudge Worker routes", () => {
 
     const contract = await call("/nudge/llms.txt");
     expect(contract.headers.get("Content-Type")).toContain("text/markdown");
-    const guide = await contract.text();
-    expect(guide).toContain("Linear");
-    expect(guide).toContain("WebRTC data channels carry presence only");
-    expect(guide).toContain("/nudge/openapi.json");
-    expect(guide).toContain("/nudge/mcp");
-    expect(guide.split(/\s+/u).filter(Boolean).length).toBeLessThan(1_500);
+    const LLMS = await contract.text();
+    expect(LLMS.length).toBeLessThanOrEqual(4_400);
+    expect(LLMS).toContain("Linear");
+    expect(LLMS).toContain("WebRTC data channels carry presence only");
+    expect(LLMS).toContain("/nudge/openapi.json");
+    expect(LLMS).toContain("/nudge/mcp");
+    expect(LLMS.split(/\s+/u).filter(Boolean).length).toBeLessThan(1_100);
 
     const shell = await call(`/nudge/r/${registration.room.id}`);
     expect(shell.status).toBe(200);
@@ -109,6 +145,8 @@ describe("Nudge Worker routes", () => {
     const response = await call("/nudge/openapi.json");
     expect(response.status).toBe(200);
     type SchemaNode = {
+      additionalProperties?: boolean;
+      $ref?: string;
       oneOf?: unknown[];
       anyOf?: Array<{ $ref?: string }>;
       required?: string[];
@@ -151,19 +189,24 @@ describe("Nudge Worker routes", () => {
     expect(toolSchema).toBeDefined();
     const toolArguments = spec.components.schemas.McpRequest?.properties?.params?.properties?.arguments;
     expect(toolArguments?.oneOf).toBeUndefined();
-    expect(toolArguments?.anyOf?.length).toBe(6);
+    expect(toolArguments?.anyOf?.length).toBe(7);
     expect(spec.components.schemas.McpRequest?.properties?.method?.enum).toContain("server/discover");
     expect(spec.components.schemas.McpRequest?.properties?.method?.enum).toContain("ping");
     expect(spec.components.schemas.McpRequest?.properties?.params?.properties?._meta?.type).toBe("object");
+    expect(spec.components.schemas.CreateRoomRequest?.required).toEqual(["timezone"]);
+    expect(spec.components.schemas.CreateRoomRequest?.properties?.todos?.$ref).toBe("#/components/schemas/AgentTodos");
+    expect(spec.components.schemas.AgentTodo?.additionalProperties).toBe(false);
+    expect(spec.components.schemas.UpdateRoomRequest?.properties?.linear?.type).toEqual(["object", "null"]);
     for (const reference of toolArguments?.anyOf ?? []) {
       const schemaName = reference.$ref?.split("/").pop();
       const argumentSchema = schemaName ? spec.components.schemas[schemaName] : undefined;
       expect(argumentSchema?.required).toContain("roomId");
       expect(argumentSchema?.properties?.roomId?.pattern).toBe("^[A-Za-z0-9_-]{22}$");
+      expect(argumentSchema?.additionalProperties).toBe(false);
     }
     const httpToolRequest = toolSchema?.requestBody?.content?.["application/json"]?.schema;
     expect(httpToolRequest?.oneOf).toBeUndefined();
-    expect(httpToolRequest?.anyOf).toHaveLength(6);
+    expect(httpToolRequest?.anyOf).toHaveLength(7);
   });
 
   it("lists stateless MCP tools with strict schemas and negotiates protocol versions", async () => {
@@ -180,9 +223,11 @@ describe("Nudge Worker routes", () => {
     expect(listed.headers.get("MCP-Protocol-Version")).toBe("2025-11-25");
     expect(listed.headers.get("Mcp-Method")).toBe("tools/list");
     expect(listed.headers.get("Mcp-Session-Id")).toBeNull();
-    const tools = (await listed.json() as { result: { tools: Array<{ name: string; inputSchema: { additionalProperties: boolean; required: string[] }; annotations: Record<string, boolean> }> } }).result.tools;
+    const listResult = (await listed.json() as { result: { resultType: string; ttlMs: number; cacheScope: string; tools: Array<{ name: string; inputSchema: { additionalProperties: boolean; required: string[] }; annotations: Record<string, boolean> }> } }).result;
+    expect(listResult).toMatchObject({ resultType: "complete", ttlMs: 3_600_000, cacheScope: "public" });
+    const tools = listResult.tools;
     expect(tools.map(({ name }) => name)).toEqual([
-      "get_room", "sync_room", "send_nudge", "get_log", "update_room", "delete_room",
+      "get_room", "sync_room", "set_todos", "send_nudge", "get_log", "update_room", "delete_room",
     ]);
     for (const tool of tools) {
       expect(tool.inputSchema.additionalProperties).toBe(false);
@@ -190,6 +235,9 @@ describe("Nudge Worker routes", () => {
     }
     expect(tools.some(({ name }) => name === "create_room" || name === "renew_room")).toBe(false);
     expect(tools.find(({ name }) => name === "delete_room")?.annotations.destructiveHint).toBe(true);
+    expect(tools.find(({ name }) => name === "set_todos")?.annotations).toMatchObject({
+      readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+    });
 
     const initialized = await call("/nudge/mcp", {
       method: "POST",
@@ -227,6 +275,27 @@ describe("Nudge Worker routes", () => {
     const result = await success.json() as { result: { structuredContent: { room: { id: string } } } };
     expect(result.result.structuredContent.room.id).toBe(registration.room.id);
 
+    const setTodos = await call("/nudge/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "set_todos",
+        Authorization: `Bearer ${registration.agentKey}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "set_todos",
+          arguments: { roomId: registration.room.id, todos: [{ id: "mcp-task", title: "MCP task" }] },
+        },
+      }),
+    });
+    const todosResult = await setTodos.json() as { result: { structuredContent: { todosCount: number } } };
+    expect(todosResult.result.structuredContent.todosCount).toBe(1);
+
     const unknown = await call("/nudge/mcp", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -252,7 +321,7 @@ describe("Nudge Worker routes", () => {
   it("provides the HTTP tools bridge and rejects GET on MCP and individual tools", async () => {
     const { registration } = await addRoom();
     const listed = await call("/nudge/tools");
-    expect((await listed.json() as { tools: unknown[] }).tools).toHaveLength(6);
+    expect((await listed.json() as { tools: unknown[] }).tools).toHaveLength(7);
 
     const fetchSpy = vi.spyOn(app, "fetch");
     const callerIp = "198.51.100.23";
@@ -274,6 +343,25 @@ describe("Nudge Worker routes", () => {
         new URL(request.url).pathname === `/nudge/rooms/${registration.room.id}`);
     expect(internalRequest?.headers.get("CF-Connecting-IP")).toBe(callerIp);
 
+    const setTodos = await call("/nudge/tools/set_todos", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${registration.agentKey}`,
+        "Content-Type": "application/json",
+        "Mcp-Name": "set_todos",
+      },
+      body: JSON.stringify({ roomId: registration.room.id, todos: [{ id: "http-task", title: "HTTP task" }] }),
+    });
+    expect(setTodos.status).toBe(200);
+    expect(await setTodos.json()).toMatchObject({ todosCount: 1 });
+    const oversizedTool = await call("/nudge/tools/set_todos", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${registration.agentKey}`, "Content-Type": "application/json" },
+      body: `${JSON.stringify({ roomId: registration.room.id, todos: [] })}${" ".repeat(1_048_577)}`,
+    });
+    expect(oversizedTool.status).toBe(413);
+    expect(await oversizedTool.json()).toEqual({ error: "body_too_large" });
+
     for (const path of ["/nudge/mcp", "/nudge/tools/get_room"]) {
       const response = await call(path, { method: "GET" });
       expect(response.status).toBe(405);
@@ -282,6 +370,46 @@ describe("Nudge Worker routes", () => {
     const head = await call("/nudge/mcp", { method: "HEAD" });
     expect(head.status).toBe(405);
     expect(head.headers.get("Allow")).toContain("POST");
+  });
+
+  it("keys tool rate limits by caller IP and MCP tool name", async () => {
+    const { registration } = await addAgentRoom();
+    const callerIp = "198.51.100.24";
+    const keys: string[] = [];
+    const runtimeEnv = {
+      ...bindings,
+      LIMITER: {
+        limit: async ({ key }: { key: string }) => {
+          keys.push(key);
+          return { success: true };
+        },
+      },
+    } as unknown as Env;
+    for (const name of ["get_room", "sync_room"]) {
+      const response = await call("/nudge/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${registration.agentKey}`,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": callerIp,
+          "Mcp-Method": "tools/call",
+          "Mcp-Name": name,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: name,
+          method: "tools/call",
+          params: { name, arguments: { roomId: registration.room.id } },
+        }),
+      }, runtimeEnv);
+      expect(response.status).toBe(200);
+    }
+    expect(keys.filter((key) => key.startsWith(`agent-mcp:${callerIp}:`))).toEqual([
+      `agent-mcp:${callerIp}:get_room`,
+      `agent-mcp:${callerIp}:sync_room`,
+    ]);
+    expect(keys).toContain(`agent-status:${callerIp}`);
+    expect(keys).toContain(`agent-sync:${callerIp}`);
   });
 
   it("answers discovery HEAD requests without a body and preserves GET headers", async () => {
@@ -382,6 +510,20 @@ describe("Nudge Worker routes", () => {
     }));
     expect(invalidLinear.status).toBe(422);
     expect(await invalidLinear.json()).toEqual({ error: "invalid_linear" });
+    const invalidTodos = await call("/nudge/rooms", json({
+      timezone: "UTC",
+      todos: [{ id: "walk", title: "Walk", extra: true }],
+    }));
+    expect(invalidTodos.status).toBe(422);
+    expect(await invalidTodos.json()).toEqual({ error: "invalid_todos" });
+    const oversizedBody = `${JSON.stringify({ timezone: "UTC" })}${" ".repeat(1_048_577)}`;
+    const oversizedCreate = await call("/nudge/rooms", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: oversizedBody,
+    });
+    expect(oversizedCreate.status).toBe(413);
+    expect(await oversizedCreate.json()).toEqual({ error: "body_too_large" });
 
     const unpaid = await call("/nudge/rooms", json({
       name: "Test",
@@ -415,6 +557,68 @@ describe("Nudge Worker routes", () => {
       bindings.SVM_NETWORK,
     ]);
     expect(manifestData.resources).toHaveLength(2);
+  });
+
+  it("initializes agent-only rooms and rooms with neither todo source", async () => {
+    const agentRoom = await addAgentRoom([{ id: "walk", title: "Take a walk" }]);
+    const agentStatus = await agentRoom.stub.fetch("https://room/status");
+    expect(await agentStatus.json()).toMatchObject({
+      sources: { linear: false, agentTodos: 1 },
+      todosCount: 1,
+      ready: [{ id: "agent:walk", identifier: "walk", title: "Take a walk", url: `https://getwetware.xyz/nudge/r/${agentRoom.registration.room.id}` }],
+    });
+
+    const emptyRoom = await addAgentRoom();
+    const emptyStatus = await emptyRoom.stub.fetch("https://room/status");
+    expect(await emptyStatus.json()).toMatchObject({
+      sources: { linear: false, agentTodos: 0 },
+      todosCount: 0,
+      ready: [],
+    });
+  });
+
+  it("replaces strict agent todo lists with namespaced dependencies and readiness", async () => {
+    const { registration } = await addAgentRoom();
+    const path = `/nudge/rooms/${registration.room.id}/todos`;
+    const headers = { Authorization: `Bearer ${registration.agentKey}`, "Content-Type": "application/json" };
+    const blocked = await call(path, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ todos: [
+        { id: "next", title: "Next", dependsOn: ["base"] },
+        { id: "base", title: "Base" },
+      ] }),
+    });
+    expect(blocked.status).toBe(200);
+    expect(await blocked.json()).toMatchObject({
+      todosCount: 2,
+      ready: [{ id: "agent:base", identifier: "base" }],
+      warnings: [],
+    });
+
+    const unknown = await call(path, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ todos: [{ id: "orphan", title: "Orphan", dependsOn: ["missing"] }] }),
+    });
+    expect(await unknown.json()).toMatchObject({
+      todosCount: 1,
+      ready: [{ id: "agent:orphan" }],
+      warnings: ["unknown_dependency:orphan:agent:missing"],
+    });
+
+    for (const todos of [
+      [{ id: "same", title: "One" }, { id: "same", title: "Two" }],
+      Array.from({ length: 501 }, (_, index) => ({ id: `task-${index}`, title: "Task" })),
+    ]) {
+      const invalid = await call(path, { method: "PUT", headers, body: JSON.stringify({ todos }) });
+      expect(invalid.status).toBe(422);
+      expect(await invalid.json()).toEqual({ error: "invalid_todos" });
+    }
+    const oversized = `${JSON.stringify({ todos: [] })}${" ".repeat(1_048_577)}`;
+    const limited = await call(path, { method: "PUT", headers, body: oversized });
+    expect(limited.status).toBe(413);
+    expect(await limited.json()).toEqual({ error: "body_too_large" });
   });
 
   it("rejects missing and wrong agent keys, allows the correct bearer key, and returns 410 after expiry", async () => {
@@ -484,6 +688,45 @@ describe("Nudge Worker routes", () => {
 
     const status = await call(path, { headers: { Authorization: headers.Authorization } });
     expect((await status.json() as { room: { timezone: string } }).room.timezone).toBe("UTC");
+  });
+
+  it("detaches Linear and rejects attaching filters without an API key", async () => {
+    const { registration, stub } = await addRoom();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? new URL(input) : new URL(input instanceof URL ? input : input.url);
+      if (url.hostname === "api.linear.app") {
+        return new Response(JSON.stringify({
+          data: { issues: { nodes: [linearIssueNode()], pageInfo: { hasNextPage: false, endCursor: null } } },
+        }), { status: 200 });
+      }
+      return new Response(null, { status: 500 });
+    });
+    await stub.fetch(new Request("https://room/sync", { method: "POST" }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const headers = { Authorization: `Bearer ${registration.agentKey}`, "Content-Type": "application/json" };
+    const detached = await call(`/nudge/rooms/${registration.room.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ linear: null }),
+    });
+    expect(detached.status).toBe(200);
+    expect(await detached.json()).toMatchObject({ sync: { source: "agent", todosCount: 0 } });
+    const status = await call(`/nudge/rooms/${registration.room.id}`, { headers: { Authorization: headers.Authorization } });
+    expect(await status.json()).toMatchObject({ sources: { linear: false, agentTodos: 0 }, todosCount: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const agentRoom = await addAgentRoom();
+    const attach = await call(`/nudge/rooms/${agentRoom.registration.room.id}`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${agentRoom.registration.agentKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ linear: { teamKey: "ENG" } }),
+    });
+    expect(attach.status).toBe(422);
+    expect(await attach.json()).toEqual({ error: "invalid_linear" });
   });
 
   it("limits a room to four phone registrations", async () => {

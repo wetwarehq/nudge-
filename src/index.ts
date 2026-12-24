@@ -1,5 +1,6 @@
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { normalizeAgentTodos, parseAgentTodos, type AgentTodoInput } from "../shared/agent-todos";
 import { APP_JS, SW_JS } from "./client-bundle";
 import { encryptLinearKey } from "./crypto";
 import { buildRoomRegistration } from "./create-room";
@@ -27,12 +28,13 @@ type AppMiddleware = MiddlewareHandler<{ Bindings: Env; Variables: AppVariables 
 type CreateInput = {
   name: string;
   timezone: string;
-  linear: {
+  linear?: {
     apiKey: string;
     teamKey?: string;
     projectId?: string;
     label?: string;
   };
+  todos?: AgentTodoInput[];
 };
 
 const BASE = "/nudge";
@@ -149,7 +151,7 @@ app.get(`${BASE}`, (c) => {
   if (representation === "json") {
     return c.json({
       name: "Nudge",
-      description: "An agentic reminder room for Linear todos.",
+      description: "Agent-supplied todos with optional Linear sync in reminder rooms.",
       docs: `${BASE}/llms.txt`,
       openapi: `${BASE}/openapi.json`,
       x402: `${BASE}/.well-known/x402`,
@@ -159,6 +161,7 @@ app.get(`${BASE}`, (c) => {
         { method: "POST", path: `${BASE}/rooms/{id}/renew`, paid: true },
         { method: "GET", path: `${BASE}/rooms/{id}`, auth: "bearer" },
         { method: "POST", path: `${BASE}/rooms/{id}/sync`, auth: "bearer" },
+        { method: "PUT", path: `${BASE}/rooms/{id}/todos`, auth: "bearer" },
         { method: "POST", path: `${BASE}/rooms/{id}/nudge`, auth: "bearer" },
         { method: "GET", path: `${BASE}/rooms/{id}/log`, auth: "bearer" },
         { method: "PATCH", path: `${BASE}/rooms/{id}`, auth: "bearer" },
@@ -202,13 +205,19 @@ app.get(`${BASE}/openapi.json`, (c) =>
   c.json(openApiDocument, 200, { "Cache-Control": "public, max-age=300" }),
 );
 
-app.post(`${BASE}/mcp`, rateLimit("agent-mcp"), (c) =>
+app.post(`${BASE}/mcp`, rateLimit("agent-mcp", (c) => {
+  const name = c.req.header("Mcp-Name");
+  return name && isMcpToolName(name) ? name : undefined;
+}), (c) =>
   handleMcpRequest(c.req.raw, (name, args) => invokeAgentTool(c, name, args)),
 );
 
 app.get(`${BASE}/tools`, (c) => c.json({ description: MCP_INSTRUCTIONS, tools: MCP_TOOLS }));
 
-app.post(`${BASE}/tools/:name`, rateLimit("agent-tools"), async (c) => {
+app.post(`${BASE}/tools/:name`, rateLimit("agent-tools", (c) => {
+  const name = c.req.param("name");
+  return name && isMcpToolName(name) ? name : undefined;
+}), async (c) => {
   const name = c.req.param("name");
   if (!isMcpToolName(name)) return c.json({ error: "unknown_tool" }, 404);
   const version = c.req.header("MCP-Protocol-Version");
@@ -221,10 +230,12 @@ app.post(`${BASE}/tools/:name`, rateLimit("agent-tools"), async (c) => {
   if (c.req.header("Mcp-Name") && c.req.header("Mcp-Name") !== name) {
     return c.json({ error: "invalid_mcp_name" }, 400);
   }
-  const parsed = await readJson(c, 16_384);
+  const parsed = await readJson(c, 1_048_576);
   if (!parsed.ok) {
     return parsed.error === "invalid_json"
       ? c.json({ error: "invalid_json" }, 400)
+      : parsed.error === "body_too_large"
+        ? c.json({ error: "body_too_large" }, 413)
       : c.json({ error: "invalid_params" }, 422);
   }
   const validation = validateToolArguments(name, parsed.value);
@@ -331,7 +342,7 @@ app.post(
   (c, next) =>
     x402PaymentMiddleware(c.env, `POST ${c.req.path}`, {
       price: c.env.ROOM_PRICE_USD,
-      description: "Create a 30-day Nudge room linked to Linear",
+      description: "Create a 30-day Nudge reminder room.",
       unpaidMessage: `Pay $${c.env.ROOM_PRICE_USD} USDC with x402 to create a 30-day reminder room.`,
     })(c, next),
   async (c) => createRoom(c),
@@ -367,6 +378,29 @@ app.post(`${BASE}/rooms/:id/sync`, rateLimit("agent-sync"), async (c) => {
   const auth = await authorize(c.env, c.req.param("id"), "agent", bearer(c.req.header("Authorization")));
   if (auth.response) return auth.response;
   const response = await roomFetch(c.env, c.req.param("id"), "/sync", "POST", {});
+  return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
+});
+
+app.put(`${BASE}/rooms/:id/todos`, rateLimit("agent-todos"), async (c) => {
+  const id = c.req.param("id");
+  const auth = await authorize(c.env, id, "agent", bearer(c.req.header("Authorization")));
+  if (auth.response) return auth.response;
+  const parsed = await readJson(c, 1_048_576);
+  if (!parsed.ok) {
+    return parsed.error === "invalid_json"
+      ? c.json({ error: "invalid_json" }, 400, privateJsonHeaders)
+      : parsed.error === "body_too_large"
+        ? c.json({ error: "body_too_large" }, 413, privateJsonHeaders)
+      : validationError(c, "invalid_todos");
+  }
+  if (!isRecord(parsed.value) || Object.keys(parsed.value).some((key) => key !== "todos")) {
+    return validationError(c, "invalid_todos");
+  }
+  const todos = parseAgentTodos(parsed.value.todos);
+  if (!todos) return validationError(c, "invalid_todos");
+  const response = await roomFetch(c.env, id, "/todos", "PUT", {
+    todos: normalizeAgentTodos(todos, id),
+  });
   return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
 });
 
@@ -406,6 +440,8 @@ app.patch(`${BASE}/rooms/:id`, rateLimit("agent-update"), async (c) => {
   if (!parsed.ok) {
     return parsed.error === "invalid_json"
       ? c.json({ error: "invalid_json" }, 400, privateJsonHeaders)
+      : parsed.error === "body_too_large"
+        ? c.json({ error: "body_too_large" }, 413, privateJsonHeaders)
       : validationError(c, "invalid_body");
   }
   if (
@@ -415,13 +451,16 @@ app.patch(`${BASE}/rooms/:id`, rateLimit("agent-update"), async (c) => {
     return validationError(c, "invalid_body");
   }
   const body = parsed.value;
-  const update: { timezone?: string; linear?: Record<string, unknown> } = {};
+  const update: { timezone?: string; linear?: Record<string, unknown> | null } = {};
   if (body.timezone !== undefined) {
     if (!validTimezone(body.timezone)) return validationError(c, "invalid_timezone");
     update.timezone = body.timezone;
   }
   if (body.linear !== undefined) {
-    if (!isRecord(body.linear) || Object.keys(body.linear).length === 0) return validationError(c, "invalid_linear");
+    if (body.linear === null) {
+      update.linear = null;
+    } else if (!isRecord(body.linear) || Object.keys(body.linear).length === 0) return validationError(c, "invalid_linear");
+    else {
     if (Object.keys(body.linear).some((key) => !["apiKey", "teamKey", "projectId", "label"].includes(key))) {
       return validationError(c, "invalid_linear");
     }
@@ -444,6 +483,7 @@ app.patch(`${BASE}/rooms/:id`, rateLimit("agent-update"), async (c) => {
       linear[key] = value;
     }
     update.linear = linear;
+    }
   }
   if (Object.keys(update).length === 0) return validationError(c, "invalid_body");
   const response = await roomFetch(c.env, c.req.param("id"), "/room", "PATCH", update);
@@ -613,6 +653,11 @@ async function invokeAgentTool(
       body = {};
       path += "/sync";
       break;
+    case "set_todos":
+      method = "PUT";
+      body = { todos: args.todos };
+      path += "/todos";
+      break;
     case "send_nudge":
       method = "POST";
       body = { text: args.text };
@@ -662,11 +707,16 @@ async function createRoom(c: AppContext): Promise<Response> {
   }
   const registration = await buildRoomRegistration(c.env, body);
   const { room, agentKey, joinToken } = registration;
-  const response = await roomFetch(c.env, room.id, "/init", "POST", room);
+  const response = await roomFetch(c.env, room.id, "/init", "POST", {
+    room,
+    agentTodos: normalizeAgentTodos(body.todos ?? [], room.id),
+  });
   if (!response.ok) return c.json({ error: "room_create_failed" }, 503, privateJsonHeaders);
-  c.executionCtx.waitUntil(
-    roomFetch(c.env, room.id, "/sync", "POST", {}).then(() => undefined).catch(() => undefined),
-  );
+  if (room.linear) {
+    c.executionCtx.waitUntil(
+      roomFetch(c.env, room.id, "/sync", "POST", {}).then(() => undefined).catch(() => undefined),
+    );
+  }
   return c.json(
     {
       roomId: room.id,
@@ -680,40 +730,53 @@ async function createRoom(c: AppContext): Promise<Response> {
 }
 
 async function validateCreateBody(c: AppContext, next: Parameters<AppMiddleware>[1]): ReturnType<AppMiddleware> {
-  const parsed = await readJson(c, 12_288);
+  const parsed = await readJson(c, 1_048_576);
   if (!parsed.ok) {
     return parsed.error === "invalid_json"
       ? c.json({ error: "invalid_json" }, 400, privateJsonHeaders)
-      : validationError(c, "invalid_body");
+      : parsed.error === "body_too_large"
+        ? c.json({ error: "body_too_large" }, 413, privateJsonHeaders)
+        : validationError(c, "invalid_body");
   }
   if (!isRecord(parsed.value)) return validationError(c, "invalid_body");
   const body = parsed.value;
-  if (Object.keys(body).some((key) => !["name", "timezone", "linear"].includes(key))) {
+  if (Object.keys(body).some((key) => !["name", "timezone", "linear", "todos"].includes(key))) {
     return validationError(c, "invalid_body");
   }
   if (body.name !== undefined && (typeof body.name !== "string" || body.name.length > 80)) {
     return validationError(c, "invalid_body");
   }
   if (!validTimezone(body.timezone)) return validationError(c, "invalid_timezone");
-  if (!isRecord(body.linear)) return validationError(c, "invalid_linear");
-  const linear = body.linear;
-  if (Object.keys(linear).some((key) => !["apiKey", "teamKey", "projectId", "label"].includes(key))) {
-    return validationError(c, "invalid_linear");
+  let linear: CreateInput["linear"];
+  if (body.linear !== undefined) {
+    if (!isRecord(body.linear)) return validationError(c, "invalid_linear");
+    const input = body.linear;
+    if (Object.keys(input).some((key) => !["apiKey", "teamKey", "projectId", "label"].includes(key))) {
+      return validationError(c, "invalid_linear");
+    }
+    if (typeof input.apiKey !== "string" || input.apiKey.length < 1 || input.apiKey.length > 4096) {
+      return validationError(c, "invalid_linear");
+    }
+    const optional: { teamKey?: string; projectId?: string; label?: string } = {};
+    for (const key of ["teamKey", "projectId", "label"] as const) {
+      const value = input[key];
+      if (value === undefined) continue;
+      if (typeof value !== "string" || value.length > 200) return validationError(c, "invalid_linear");
+      optional[key] = value;
+    }
+    linear = { apiKey: input.apiKey, ...optional };
   }
-  if (typeof linear.apiKey !== "string" || linear.apiKey.length < 1 || linear.apiKey.length > 4096) {
-    return validationError(c, "invalid_linear");
-  }
-  const optional: { teamKey?: string; projectId?: string; label?: string } = {};
-  for (const key of ["teamKey", "projectId", "label"] as const) {
-    const value = linear[key];
-    if (value === undefined) continue;
-    if (typeof value !== "string" || value.length > 200) return validationError(c, "invalid_linear");
-    optional[key] = value;
+  let todos: AgentTodoInput[] | undefined;
+  if (body.todos !== undefined) {
+    const parsedTodos = parseAgentTodos(body.todos);
+    if (!parsedTodos) return validationError(c, "invalid_todos");
+    todos = parsedTodos;
   }
   c.set("createInput", {
     name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : "My reminders",
     timezone: body.timezone,
-    linear: { apiKey: linear.apiKey, ...optional },
+    ...(linear ? { linear } : {}),
+    ...(todos ? { todos } : {}),
   });
   await next();
 }
@@ -748,26 +811,46 @@ async function validateCreateConfig(c: AppContext, next: Parameters<AppMiddlewar
   await next();
 }
 
-function validationError(c: AppContext, error: "invalid_body" | "invalid_timezone" | "invalid_linear"): Response {
+function validationError(c: AppContext, error: "invalid_body" | "invalid_timezone" | "invalid_linear" | "invalid_todos"): Response {
   return c.json({ error }, 422, privateJsonHeaders);
 }
 
 async function readJson(c: AppContext, maxBytes: number): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
-  const contentLength = Number(c.req.header("Content-Length") ?? 0);
+  const rawLength = c.req.header("Content-Length");
+  const contentLength = rawLength && /^\d+$/u.test(rawLength) ? Number(rawLength) : 0;
   if (contentLength > maxBytes) return { ok: false, error: "body_too_large" };
   try {
-    const text = await c.req.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) return { ok: false, error: "body_too_large" };
-    return { ok: true, value: JSON.parse(text) as unknown };
+    const reader = c.req.raw.body?.getReader();
+    if (!reader) return { ok: false, error: "invalid_json" };
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, error: "body_too_large" };
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { ok: true, value: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown };
   } catch {
     return { ok: false, error: "invalid_json" };
   }
 }
 
-function rateLimit(bucket: string): AppMiddleware {
+function rateLimit(bucket: string, scope?: (c: AppContext) => string | undefined): AppMiddleware {
   return async (c, next) => {
     const ip = c.req.header("CF-Connecting-IP") ?? "unknown";
-    const result = await c.env.LIMITER.limit({ key: `${bucket}:${ip}` });
+    const suffix = scope?.(c);
+    const result = await c.env.LIMITER.limit({ key: `${bucket}:${ip}${suffix ? `:${suffix}` : ""}` });
     if (!result.success) return c.json({ error: "rate_limited" }, 429, privateJsonHeaders);
     await next();
   };
@@ -894,48 +977,48 @@ const LLMS = `# Nudge\n\nNudge is an agentic reminder room for Linear todos. An 
 
 const LLMS_COMPACT = `# Nudge
 
-Agentic reminders for Linear todos. An agent buys a room with x402; up to four phones join its PWA. Server-side matching compares location/time heartbeats with ready todos.
+Agentic reminder rooms. An agent buys a room with x402; up to four phones join its PWA. Todos may come from an agent, optional Linear sync, or both.
 
 ## Discovery and payment
 
-- \`GET /nudge\`: browsers requesting \`text/html\` get the landing page; \`application/json\` gets the index; Markdown is the default.
+- \`GET /nudge\`: HTML for browsers, JSON for \`Accept: application/json\`, Markdown otherwise.
 - \`GET /nudge/openapi.json\`: OpenAPI 3.1. \`GET /nudge/llms.txt\`: this guide.
-- \`GET /nudge/.well-known/x402\`: paid routes. \`POST /nudge/rooms\` creates a 30-day room (default \`$0.25 USDC\`); \`POST /nudge/rooms/{id}/renew\` renews it. These are x402 HTTP-only; no paid MCP tools are exposed.
-- Malformed JSON returns \`400 invalid_json\`; invalid input returns \`422 invalid_body\`, \`invalid_timezone\`, or \`invalid_linear\` before payment. 402 and paid successes use \`Cache-Control: no-store\`.
+- \`GET /nudge/.well-known/x402\`: paid routes. \`POST /nudge/rooms\` creates a 30-day room; \`POST /nudge/rooms/{id}/renew\` renews it. Both are x402 HTTP-only.
+- JSON request bodies are capped at 1 MiB.
+- Create body: \`{timezone, name?, linear?: {apiKey, teamKey?, projectId?, label?}, todos?: AgentTodo[]}\`. Linear and todos are independently optional. Invalid todos return \`422 invalid_todos\` before payment. Unpaid create returns 402 with \`PAYMENT-REQUIRED\`; use an x402 client to pay and retry. Paid responses are \`no-store\`.
+- AgentTodo: strict \`id\`/ \`title\`, optional HTTPS \`url\`, \`dueDate\` (YYYY-MM-DD), \`place\` ({lat,lng,radiusM?}), \`dependsOn\` IDs and \`done\`; max 500, unique IDs. IDs become \`agent:<id>\`.
 
 ## Agent API
 
-Keep the returned \`agentKey\` private. Send \`Authorization: Bearer <agentKey>\`:
+Keep \`agentKey\` private. Use \`Authorization: Bearer <agentKey>\`:
 
-- \`GET /nudge/rooms/{id}\`: status, presence, ready todos.
-- \`POST /nudge/rooms/{id}/sync\`: sync Linear.
-- \`POST /nudge/rooms/{id}/nudge\`: send \`{ "text": "...", "todoId": "optional" }\`.
-- \`GET /nudge/rooms/{id}/log?limit=10\`: recent nudges.
-- \`PATCH /nudge/rooms/{id}\`: update timezone or Linear settings.
-- \`DELETE /nudge/rooms/{id}\`: wipe the room.
+- \`GET /nudge/rooms/{id}\`: status, ready todos, warnings, \`sources\`.
+- \`PUT /nudge/rooms/{id}/todos\` with \`{todos:[...]}\`: replace agent todos; Linear todos remain.
+- \`POST /nudge/rooms/{id}/sync\`: sync Linear, or recompute agent todos when Linear is absent.
+- \`PATCH /nudge/rooms/{id}\`: update timezone/Linear settings; \`{"linear":null}\` detaches Linear.
+- \`POST /nudge/rooms/{id}/nudge\` with \`{text, todoId?}\`; \`GET /nudge/rooms/{id}/log?limit=10\`; \`DELETE /nudge/rooms/{id}\`.
 
-\`POST /nudge/mcp\` is stateless JSON-RPC MCP (2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26); it supports \`server/discover\`, \`initialize\`, \`ping\`, \`tools/list\`, and \`tools/call\`. \`GET /nudge/tools\` and \`POST /nudge/tools/{name}\` are the HTTP bridge. Tools: \`get_room\`, \`sync_room\`, \`send_nudge\`, \`get_log\`, \`update_room\`, \`delete_room\`; calls use the same bearer key.
+## MCP and phones
 
-## Phones and privacy
+\`POST /nudge/mcp\` is stateless MCP (\`tools/list\`, \`tools/call\`); \`GET /nudge/tools\` lists tools and \`POST /nudge/tools/{name}\` is the HTTP bridge. Tools include \`set_todos\`. Room creation and renewal are never tools.
 
-Open the invite at \`/nudge/r/{id}\`; its fragment join token is stored locally. Heartbeats are sent while visible; latest location replaces prior location. OpenRouter receives task context and distance, never coordinates. WebSocket carries updates; optional WebRTC data channels carry presence only. The server decides when to nudge.
+Open the invite at \`/nudge/r/{id}\`; its fragment join token is stored locally. Location heartbeats are sent while visible; no location history is kept. The model receives task context and distance, never coordinates. WebRTC data channels carry presence only; nudges come from the server.
 
 ## Curl sheet
 
 \`\`\`sh
-# Unpaid create returns 402 with PAYMENT-REQUIRED; use an x402 client to attach PAYMENT-SIGNATURE.
-curl -i -X POST https://getwetware.xyz/nudge/rooms -H 'Content-Type: application/json' \\
-  -d '{"timezone":"UTC","linear":{"apiKey":"<LINEAR_API_KEY>"}}'
+# Unpaid create returns 402; an x402 client attaches PAYMENT-SIGNATURE and retries.
+curl -i -X POST https://getwetware.xyz/nudge/rooms -H 'Content-Type: application/json' -d '{"timezone":"UTC","todos":[{"id":"walk","title":"Take a walk"}]}'
 export ROOM_ID='room-id' AGENT_KEY='agent-key'
 curl -H "Authorization: Bearer $AGENT_KEY" https://getwetware.xyz/nudge/rooms/$ROOM_ID
+curl -X PUT -H "Authorization: Bearer $AGENT_KEY" -H 'Content-Type: application/json' -d '{"todos":[{"id":"walk","title":"Take a walk"}]}' https://getwetware.xyz/nudge/rooms/$ROOM_ID/todos
 curl -X POST -H "Authorization: Bearer $AGENT_KEY" https://getwetware.xyz/nudge/rooms/$ROOM_ID/sync
-curl -X POST -H "Authorization: Bearer $AGENT_KEY" -H 'Content-Type: application/json' \\
-  -d '{"text":"Take a short break"}' https://getwetware.xyz/nudge/rooms/$ROOM_ID/nudge
-curl -H "Authorization: Bearer $AGENT_KEY" 'https://getwetware.xyz/nudge/rooms/'"$ROOM_ID"'/log?limit=10'
-curl -X POST -H 'Content-Type: application/json' \\
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' https://getwetware.xyz/nudge/mcp
+curl -X POST -H "Authorization: Bearer $AGENT_KEY" -H 'Content-Type: application/json' -d '{"text":"Take a short break"}' https://getwetware.xyz/nudge/rooms/$ROOM_ID/nudge
+curl -H "Authorization: Bearer $AGENT_KEY" "https://getwetware.xyz/nudge/rooms/$ROOM_ID/log?limit=10"
+curl -X POST -H "Authorization: Bearer $AGENT_KEY" -H 'Content-Type: application/json' -d "{\"roomId\":\"$ROOM_ID\",\"todos\":[{\"id\":\"walk\",\"title\":\"Take a walk\"}]}" https://getwetware.xyz/nudge/tools/set_todos
+curl -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' https://getwetware.xyz/nudge/mcp
 \`\`\`
 
-Expired rooms return 410 except renewal. Never share agent keys or join links publicly.`;
+Never share agent keys or join links publicly.`;
 
 export default app;

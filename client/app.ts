@@ -35,6 +35,9 @@ if (root) {
   const todos = document.querySelector<HTMLUListElement>("#todos")!;
   const todoCount = document.querySelector<HTMLElement>("#todo-count")!;
   const feedKey = `nudge:${roomId}:feed`;
+  const clearedAtKey = `nudge:${roomId}:clearedAt`;
+  const storedClearedAt = Number(localStorage.getItem(clearedAtKey));
+  let clearedAt = Number.isFinite(storedClearedAt) ? storedClearedAt : 0;
   const seen = new Set<string>();
   let socket: WebSocket | null = null;
   let mesh: RTCMesh | null = null;
@@ -48,7 +51,7 @@ if (root) {
     connectionLabel.classList.toggle("connected", connected);
   };
   const saveNudge = (nudge: Extract<Message, { type: "nudge" }>, notify = true): void => {
-    if (nudge.roomId !== roomId) return;
+    if (nudge.roomId !== roomId || nudge.ts <= clearedAt) return;
     if (seen.has(nudge.id)) return;
     seen.add(nudge.id);
     const items = JSON.parse(localStorage.getItem(feedKey) ?? "[]") as Array<{ id: string; text: string; url?: string; ts: number }>;
@@ -231,8 +234,11 @@ if (root) {
     }
   };
 
-  drawFeed(JSON.parse(localStorage.getItem(feedKey) ?? "[]") as Array<{ id: string; text: string; url?: string; ts: number }>);
-  for (const item of JSON.parse(localStorage.getItem(feedKey) ?? "[]") as Array<{ id: string }>) seen.add(item.id);
+  const savedNudges = JSON.parse(localStorage.getItem(feedKey) ?? "[]") as Array<{ id: string; text: string; url?: string; ts: number }>;
+  const visibleNudges = savedNudges.filter((item) => item.ts > clearedAt);
+  if (visibleNudges.length !== savedNudges.length) localStorage.setItem(feedKey, JSON.stringify(visibleNudges));
+  drawFeed(visibleNudges);
+  for (const item of visibleNudges) seen.add(item.id);
   if ("serviceWorker" in navigator) {
     void navigator.serviceWorker.register("/nudge/sw.js", { scope: "/nudge/" }).catch(() => undefined);
   }
@@ -281,7 +287,10 @@ if (root) {
     }
   });
   document.querySelector<HTMLButtonElement>("#clear")?.addEventListener("click", () => {
+    clearedAt = Date.now();
+    localStorage.setItem(clearedAtKey, String(clearedAt));
     localStorage.removeItem(feedKey);
+    seen.clear();
     drawFeed([]);
   });
   window.addEventListener("pagehide", () => {

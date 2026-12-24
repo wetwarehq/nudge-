@@ -15,6 +15,15 @@ const PHONE_STALE_MS = 7 * 24 * 60 * 60 * 1000;
 
 type SocketAttachment = { phoneId: string };
 
+function linearConfigFingerprint(room: RoomRecord): string {
+  return JSON.stringify({
+    encryptedApiKey: room.linear.encryptedApiKey,
+    teamKey: room.linear.teamKey ?? null,
+    projectId: room.linear.projectId ?? null,
+    label: room.linear.label ?? null,
+  });
+}
+
 export class NudgeRoom extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -242,11 +251,15 @@ export class NudgeRoom extends DurableObject<Env> {
     const room = original.room;
     if (!room) return Response.json({ error: "not_found" }, { status: 404 });
     if (room.expiresAt <= Date.now()) return Response.json({ error: "expired" }, { status: 410 });
+    const fingerprint = linearConfigFingerprint(room);
     try {
       const apiKey = await decryptLinearKey(room.linear.encryptedApiKey, this.env.SESSION_SECRET);
       const result = await syncLinear(apiKey, room.linear);
       const latest = this.load();
       if (!latest.room || latest.room.id !== room.id) return Response.json({ error: "not_found" }, { status: 404 });
+      if (linearConfigFingerprint(latest.room) !== fingerprint) {
+        return Response.json({ error: "stale_linear_config" }, { status: 409 });
+      }
       latest.todos = result.todos;
       latest.room.lastSyncAt = Date.now();
       latest.room.warnings = result.warnings;
@@ -256,13 +269,15 @@ export class NudgeRoom extends DurableObject<Env> {
       return Response.json({ todosCount: latest.todos.length, warnings: latest.room.warnings });
     } catch (error) {
       const latest = this.load();
-      if (latest.room) {
-        latest.room.lastSyncAt = Date.now();
-        if (error instanceof LinearUnauthorizedError) {
-          latest.room.warnings = [...new Set([...latest.room.warnings, "linear_unauthorized"])];
-          this.save(latest);
-          return Response.json({ error: "linear_unauthorized", todosCount: latest.todos.length }, { status: 502 });
-        }
+      if (!latest.room || latest.room.id !== room.id) return Response.json({ error: "not_found" }, { status: 404 });
+      if (linearConfigFingerprint(latest.room) !== fingerprint) {
+        return Response.json({ error: "stale_linear_config" }, { status: 409 });
+      }
+      latest.room.lastSyncAt = Date.now();
+      if (error instanceof LinearUnauthorizedError) {
+        latest.room.warnings = [...new Set([...latest.room.warnings, "linear_unauthorized"])];
+        this.save(latest);
+        return Response.json({ error: "linear_unauthorized", todosCount: latest.todos.length }, { status: 502 });
       }
       return Response.json({ error: "linear_sync_failed" }, { status: 502 });
     }

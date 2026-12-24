@@ -39,9 +39,19 @@ export const AGENT_TODO_SCHEMA = {
 } as const;
 
 const agentIdPattern = /^[A-Za-z0-9._:-]{1,64}$/u;
+const MAX_AGENT_TODOS_BYTES = 512 * 1024;
 
 export function parseAgentTodos(value: unknown): AgentTodoInput[] | null {
   if (!Array.isArray(value) || value.length > 500) return null;
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(value);
+  } catch {
+    return null;
+  }
+  if (serialized === undefined || new TextEncoder().encode(serialized).byteLength > MAX_AGENT_TODOS_BYTES) {
+    return null;
+  }
   const ids = new Set<string>();
   const todos: AgentTodoInput[] = [];
   for (const item of value) {

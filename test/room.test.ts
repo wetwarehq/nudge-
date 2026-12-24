@@ -179,6 +179,26 @@ describe("room Durable Object", () => {
     });
   });
 
+  it("omits derived merged todos from persisted room state", async () => {
+    const { registration, stub } = await addAgentRoom();
+    const response = await stub.fetch(new Request("https://room/todos", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        todos: normalizeAgentTodos([{ id: "saved", title: "Saved task" }], registration.room.id),
+      }),
+    }));
+    expect(response.status).toBe(200);
+    const persisted = await runInDurableObject(stub, (_instance, state) => {
+      const row = state.storage.sql.exec<{ data: string }>(
+        "SELECT data FROM room_state WHERE id = 1",
+      ).one();
+      return JSON.parse(row.data) as Record<string, unknown>;
+    });
+    expect(persisted).not.toHaveProperty("todos");
+    expect(persisted.agentTodos).toMatchObject([{ id: "agent:saved" }]);
+  });
+
   it("syncs Linear, retains last todos on 401, joins phones, relays signals and nudges near once", async () => {
     const { registration, stub } = await addRoom();
     let linearCalls = 0;

@@ -34,4 +34,13 @@ describe("agent todos", () => {
     ];
     for (const value of invalid) expect(parseAgentTodos(value)).toBeNull();
   });
+
+  it("rejects todo batches whose serialized UTF-8 payload exceeds 512 KiB", () => {
+    const oversized = Array.from({ length: 500 }, (_, index) => ({
+      id: `task-${index}`,
+      title: "Task",
+      url: `https://example.com/${"a".repeat(1200)}`,
+    }));
+    expect(parseAgentTodos(oversized)).toBeNull();
+  });
 });

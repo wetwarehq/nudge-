@@ -50,6 +50,7 @@ export class NudgeRoom extends DurableObject<Env> {
       if (!Array.isArray(value.linearTodos)) state.linearTodos = Array.isArray(value.todos) ? value.todos : [];
       if (!Array.isArray(value.agentTodos)) state.agentTodos = [];
       if (!Array.isArray(value.linearWarnings)) state.linearWarnings = value.room?.warnings ?? [];
+      this.recomputeTodos(state);
       return state;
     } catch {
       return emptyRoomState();
@@ -57,9 +58,11 @@ export class NudgeRoom extends DurableObject<Env> {
   }
 
   private save(state: RoomState): void {
+    const persisted: Partial<RoomState> = { ...state };
+    delete persisted.todos;
     this.ctx.storage.sql.exec(
       "INSERT INTO room_state (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-      JSON.stringify(state),
+      JSON.stringify(persisted),
     );
   }
 

@@ -4,7 +4,7 @@ import type { LinearConfig, RoomRecord } from "./model";
 export type CreateRoomInput = {
   name: string;
   timezone: string;
-  linear: {
+  linear?: {
     apiKey: string;
     teamKey?: string;
     projectId?: string;
@@ -26,12 +26,12 @@ export async function buildRoomRegistration(
   const roomId = randomToken(16);
   const agentKey = randomToken(32);
   const joinToken = randomToken(32);
-  const linear: LinearConfig = {
+  const linear: LinearConfig | undefined = input.linear ? {
     encryptedApiKey: await encryptLinearKey(input.linear.apiKey, env.SESSION_SECRET),
     ...(input.linear.teamKey ? { teamKey: input.linear.teamKey } : {}),
     ...(input.linear.projectId ? { projectId: input.linear.projectId } : {}),
     ...(input.linear.label ? { label: input.linear.label } : {}),
-  };
+  } : undefined;
   return {
     room: {
       id: roomId,
@@ -40,7 +40,7 @@ export async function buildRoomRegistration(
       expiresAt: now + (Number(env.ROOM_DAYS) || 30) * 86_400_000,
       agentKeyHash: await sha256(agentKey),
       joinTokenHash: await sha256(joinToken),
-      linear,
+      ...(linear ? { linear } : {}),
       createdAt: now,
       lastSyncAt: now,
       warnings: [],

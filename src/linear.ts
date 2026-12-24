@@ -1,4 +1,4 @@
-import { buildDag, type Todo } from "../shared/dag";
+import type { Todo } from "../shared/dag";
 import { NUDGE_USER_AGENT } from "./http";
 import type { LinearConfig, RoomRecord } from "./model";
 
@@ -131,10 +131,9 @@ export async function syncLinear(
       done: false,
     };
   });
-  const dag = buildDag(todos);
   return {
-    todos: dag.todos,
-    warnings: [...dag.warnings, ...(truncated ? ["linear_truncated"] : [])],
+    todos,
+    warnings: truncated ? ["linear_truncated"] : [],
   };
 }
 
@@ -145,6 +144,6 @@ export class LinearUnauthorizedError extends Error {
   }
 }
 
-export function linearConfigForRoom(room: RoomRecord): LinearConfig {
+export function linearConfigForRoom(room: RoomRecord): LinearConfig | undefined {
   return room.linear;
 }

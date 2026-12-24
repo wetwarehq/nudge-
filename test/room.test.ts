@@ -1,5 +1,6 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { normalizeAgentTodos, type AgentTodoInput } from "../shared/agent-todos";
 import app from "../src/index";
 import { buildRoomRegistration } from "../src/create-room";
 import type { RoomState } from "../src/model";
@@ -37,6 +38,23 @@ async function addRoom() {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(registration.room),
+  }));
+  return { registration, stub };
+}
+
+async function addAgentRoom(todos: AgentTodoInput[] = []) {
+  const registration = await buildRoomRegistration(bindings, {
+    name: "Agent room",
+    timezone: "UTC",
+  });
+  const stub = bindings.ROOM.get(bindings.ROOM.idFromName(registration.room.id));
+  await stub.fetch(new Request("https://room/init", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      room: registration.room,
+      agentTodos: normalizeAgentTodos(todos, registration.room.id),
+    }),
   }));
   return { registration, stub };
 }
@@ -90,6 +108,77 @@ afterEach(() => {
 });
 
 describe("room Durable Object", () => {
+  it("matches agent todos without Linear and skips Linear fetches on sync and alarms", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const { registration, stub } = await addAgentRoom([
+      { id: "due", title: "Due agent task", dueDate: today },
+      { id: "near", title: "Nearby agent task", place: { lat: 37.7749, lng: -122.4194 } },
+    ]);
+    const requestedHosts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? new URL(input) : new URL(input instanceof URL ? input : input.url);
+      requestedHosts.push(url.hostname);
+      return new Response(JSON.stringify({ choices: [{ message: { content: "Agent reminder." } }] }), { status: 200 });
+    });
+    const socket = await openSocket(registration.room.id, registration.joinToken);
+    const messages = received(socket);
+    socket.send(JSON.stringify({ type: "hello", phoneId: "agent-phone" }));
+    await waitForMessage(messages, hasType("welcome"));
+
+    const synced = await stub.fetch(new Request("https://room/sync", { method: "POST" }));
+    expect(synced.status).toBe(200);
+    expect(await synced.json()).toMatchObject({ source: "agent", todosCount: 2 });
+    await waitForMessage(messages, hasType("nudge", (message) => message.todoId === "agent:due"));
+
+    socket.send(JSON.stringify({
+      type: "env",
+      lat: 37.7749,
+      lng: -122.4194,
+      accuracy: 20,
+      ts: Date.now(),
+      tz: "UTC",
+    }));
+    await waitForMessage(messages, hasType("nudge", (message) => message.todoId === "agent:near"));
+
+    await runInDurableObject(stub, (_instance, state) => {
+      const row = state.storage.sql.exec<{ data: string }>("SELECT data FROM room_state WHERE id = 1").one();
+      const value = JSON.parse(row.data) as { room: { lastSyncAt: number } };
+      value.room.lastSyncAt = 0;
+      state.storage.sql.exec("UPDATE room_state SET data = ? WHERE id = 1", JSON.stringify(value));
+    });
+    await runInDurableObject(stub, (instance) => {
+      if (typeof instance.alarm !== "function") throw new Error("Durable Object alarm handler is unavailable");
+      return instance.alarm();
+    });
+    expect(requestedHosts).not.toContain("api.linear.app");
+    socket.close();
+  });
+
+  it("loads legacy todos as the Linear source", async () => {
+    const { stub } = await addRoom();
+    await runInDurableObject(stub, (_instance, state) => {
+      const row = state.storage.sql.exec<{ data: string }>("SELECT data FROM room_state WHERE id = 1").one();
+      const legacy = JSON.parse(row.data) as Record<string, unknown>;
+      legacy.todos = [{
+        id: "legacy-1",
+        identifier: "LEG-1",
+        title: "Legacy todo",
+        url: "https://linear.app/acme/issue/LEG-1",
+        dependsOn: [],
+        done: false,
+      }];
+      delete legacy.linearTodos;
+      delete legacy.agentTodos;
+      delete legacy.linearWarnings;
+      state.storage.sql.exec("UPDATE room_state SET data = ? WHERE id = 1", JSON.stringify(legacy));
+    });
+    const status = await stub.fetch("https://room/status");
+    expect(await status.json()).toMatchObject({
+      sources: { linear: true, agentTodos: 0 },
+      ready: [{ id: "legacy-1", title: "Legacy todo" }],
+    });
+  });
+
   it("syncs Linear, retains last todos on 401, joins phones, relays signals and nudges near once", async () => {
     const { registration, stub } = await addRoom();
     let linearCalls = 0;
@@ -112,15 +201,23 @@ describe("room Durable Object", () => {
 
     const synced = await stub.fetch(new Request("https://room/sync", { method: "POST" }));
     expect(synced.status).toBe(200);
+    const storedAgentTodos = await stub.fetch(new Request("https://room/todos", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ todos: normalizeAgentTodos([{ id: "agent-work", title: "Agent work" }], registration.room.id) }),
+    }));
+    expect(storedAgentTodos.status).toBe(200);
     const unauthorized = await stub.fetch(new Request("https://room/sync", { method: "POST" }));
     expect(unauthorized.status).toBe(502);
     const status = await stub.fetch("https://room/status");
     const snapshot = await status.json() as {
       ready: Array<{ id: string }>;
       warnings: string[];
+      sources: { linear: boolean; agentTodos: number };
     };
-    expect(snapshot.ready.map((todo) => todo.id)).toEqual(["issue-1"]);
+    expect(snapshot.ready.map((todo) => todo.id)).toEqual(["issue-1", "agent:agent-work"]);
     expect(snapshot.warnings).toContain("linear_unauthorized");
+    expect(snapshot.sources).toEqual({ linear: true, agentTodos: 1 });
 
     const first = await openSocket(registration.room.id, registration.joinToken);
     const firstMessages = received(first);

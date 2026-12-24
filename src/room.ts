@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { readySet, type Todo } from "../shared/dag";
+import { buildDag, readySet, type Todo } from "../shared/dag";
 import { matchEnv, type Match } from "../shared/match";
 import { parsePhoneMessage, type ServerMessage } from "../shared/protocol";
 import { nudgeText } from "./agent";
@@ -16,7 +16,8 @@ const PHONE_STALE_MS = 7 * 24 * 60 * 60 * 1000;
 
 type SocketAttachment = { phoneId: string };
 
-function linearConfigFingerprint(room: RoomRecord): string {
+function linearConfigFingerprint(room: RoomRecord): string | null {
+  if (!room.linear) return null;
   return JSON.stringify({
     encryptedApiKey: room.linear.encryptedApiKey,
     teamKey: room.linear.teamKey ?? null,
@@ -45,7 +46,11 @@ export class NudgeRoom extends DurableObject<Env> {
     if (!row) return emptyRoomState();
     try {
       const value = JSON.parse(row.data) as RoomState;
-      return { ...emptyRoomState(), ...value };
+      const state = { ...emptyRoomState(), ...value };
+      if (!Array.isArray(value.linearTodos)) state.linearTodos = Array.isArray(value.todos) ? value.todos : [];
+      if (!Array.isArray(value.agentTodos)) state.agentTodos = [];
+      if (!Array.isArray(value.linearWarnings)) state.linearWarnings = value.room?.warnings ?? [];
+      return state;
     } catch {
       return emptyRoomState();
     }
@@ -70,6 +75,7 @@ export class NudgeRoom extends DurableObject<Env> {
     if (path === "/log" && request.method === "GET") return Response.json(this.log(Number(url.searchParams.get("limit"))));
     if (path === "/renew" && request.method === "POST") return this.renew(request);
     if (path === "/sync" && request.method === "POST") return this.syncNow();
+    if (path === "/todos" && request.method === "PUT") return this.replaceAgentTodos(request);
     if (path === "/nudge" && request.method === "POST") return this.manualNudge(request);
     if (path === "/room" && request.method === "PATCH") return this.updateRoom(request);
     if (path === "/wipe" && request.method === "DELETE") return this.wipe();
@@ -81,11 +87,14 @@ export class NudgeRoom extends DurableObject<Env> {
   private async initialize(request: Request): Promise<Response> {
     const state = this.load();
     if (state.room) return Response.json({ error: "room_exists" }, { status: 409 });
-    const room = (await request.json()) as RoomRecord;
+    const input = await request.json() as RoomRecord | { room: RoomRecord; agentTodos?: Todo[] };
+    const room = "room" in input ? input.room : input;
     if (!room.id || !room.agentKeyHash || !room.joinTokenHash) {
       return Response.json({ error: "invalid_room" }, { status: 400 });
     }
     state.room = room;
+    if ("room" in input && Array.isArray(input.agentTodos)) state.agentTodos = input.agentTodos;
+    this.recomputeTodos(state);
     this.save(state);
     await this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL);
     return Response.json({ ok: true });
@@ -129,6 +138,7 @@ export class NudgeRoom extends DurableObject<Env> {
       todosCount: state.todos.length,
       ready: readySet(state.todos).map((todo) => this.publicTodo(todo)),
       warnings: room.warnings,
+      sources: { linear: Boolean(room.linear), agentTodos: state.agentTodos.length },
     };
   }
 
@@ -154,26 +164,65 @@ export class NudgeRoom extends DurableObject<Env> {
     if (!state.room) return Response.json({ error: "not_found" }, { status: 404 });
     const body = (await request.json()) as {
       timezone?: string;
-      linear?: Partial<RoomRecord["linear"]> & {
+      linear?: (Partial<NonNullable<RoomRecord["linear"]>> & {
         teamKey?: string | null;
         projectId?: string | null;
         label?: string | null;
-      };
+      }) | null;
     };
     if (body.timezone) state.room.timezone = body.timezone;
-    if (body.linear) {
-      state.room.linear = {
-        ...state.room.linear,
-        ...(body.linear.encryptedApiKey ? { encryptedApiKey: body.linear.encryptedApiKey } : {}),
+    if (body.linear === null) {
+      delete state.room.linear;
+      state.linearTodos = [];
+      state.linearWarnings = [];
+    } else if (body.linear) {
+      const current = state.room.linear;
+      const encryptedApiKey = body.linear.encryptedApiKey ?? current?.encryptedApiKey;
+      if (!encryptedApiKey) return Response.json({ error: "invalid_linear" }, { status: 422 });
+      const updatedLinear: NonNullable<RoomRecord["linear"]> = {
+        encryptedApiKey,
+        ...(current?.teamKey ? { teamKey: current.teamKey } : {}),
+        ...(current?.projectId ? { projectId: current.projectId } : {}),
+        ...(current?.label ? { label: current.label } : {}),
       };
       for (const key of ["teamKey", "projectId", "label"] as const) {
-        if (body.linear[key] === null) delete state.room.linear[key];
-        else if (typeof body.linear[key] === "string") state.room.linear[key] = body.linear[key];
+        if (body.linear[key] === null) delete updatedLinear[key];
+        else if (typeof body.linear[key] === "string") updatedLinear[key] = body.linear[key];
       }
+      state.room.linear = updatedLinear;
     }
-    state.room.warnings = state.room.warnings.filter((warning) => warning !== "linear_unauthorized");
+    if (body.linear !== undefined) {
+      if (body.linear !== null) state.linearWarnings = state.linearWarnings.filter((warning) => warning !== "linear_unauthorized");
+      this.recomputeTodos(state);
+      this.save(state);
+      this.broadcastTodos(state.todos);
+      return Response.json({ ok: true });
+    }
     this.save(state);
     return Response.json({ ok: true });
+  }
+
+  private async replaceAgentTodos(request: Request): Promise<Response> {
+    const state = this.load();
+    if (!state.room) return Response.json({ error: "not_found" }, { status: 404 });
+    const body = await request.json() as { todos?: unknown };
+    if (!Array.isArray(body.todos)) return Response.json({ error: "invalid_todos" }, { status: 422 });
+    state.agentTodos = body.todos as Todo[];
+    this.recomputeTodos(state);
+    this.save(state);
+    this.broadcastTodos(state.todos);
+    await this.matchAndDeliver({}, "sync");
+    return Response.json({
+      todosCount: state.todos.length,
+      ready: readySet(state.todos).map((todo) => this.publicTodo(todo)),
+      warnings: state.room.warnings,
+    });
+  }
+
+  private recomputeTodos(state: RoomState): void {
+    const result = buildDag([...state.linearTodos, ...state.agentTodos]);
+    state.todos = result.todos;
+    if (state.room) state.room.warnings = [...new Set([...state.linearWarnings, ...result.warnings])];
   }
 
   private async wipe(): Promise<Response> {
@@ -252,6 +301,18 @@ export class NudgeRoom extends DurableObject<Env> {
     const room = original.room;
     if (!room) return Response.json({ error: "not_found" }, { status: 404 });
     if (room.expiresAt <= Date.now()) return Response.json({ error: "expired" }, { status: 410 });
+    if (!room.linear) {
+      this.recomputeTodos(original);
+      this.save(original);
+      this.broadcastTodos(original.todos);
+      await this.matchAndDeliver({}, "sync");
+      return Response.json({
+        source: "agent",
+        todosCount: original.todos.length,
+        ready: readySet(original.todos).map((todo) => this.publicTodo(todo)),
+        warnings: room.warnings,
+      });
+    }
     const fingerprint = linearConfigFingerprint(room);
     try {
       const apiKey = await decryptLinearKey(room.linear.encryptedApiKey, this.env.SESSION_SECRET);
@@ -261,9 +322,10 @@ export class NudgeRoom extends DurableObject<Env> {
       if (linearConfigFingerprint(latest.room) !== fingerprint) {
         return Response.json({ error: "stale_linear_config" }, { status: 409 });
       }
-      latest.todos = result.todos;
+      latest.linearTodos = result.todos;
+      latest.linearWarnings = result.warnings;
       latest.room.lastSyncAt = Date.now();
-      latest.room.warnings = result.warnings;
+      this.recomputeTodos(latest);
       this.save(latest);
       this.broadcastTodos(latest.todos);
       await this.matchAndDeliver({}, "sync");
@@ -276,7 +338,8 @@ export class NudgeRoom extends DurableObject<Env> {
       }
       latest.room.lastSyncAt = Date.now();
       if (error instanceof LinearUnauthorizedError) {
-        latest.room.warnings = [...new Set([...latest.room.warnings, "linear_unauthorized"])];
+        latest.linearWarnings = [...new Set([...latest.linearWarnings, "linear_unauthorized"])];
+        this.recomputeTodos(latest);
         this.save(latest);
         return Response.json({ error: "linear_unauthorized", todosCount: latest.todos.length }, { status: 502 });
       }
@@ -412,7 +475,7 @@ export class NudgeRoom extends DurableObject<Env> {
       await this.wipe();
       return;
     }
-    if (Date.now() - room.lastSyncAt >= ALARM_INTERVAL) await this.syncNow();
+    if (room.linear && Date.now() - room.lastSyncAt >= ALARM_INTERVAL) await this.syncNow();
     await this.matchAndDeliver({}, "alarm");
     const latest = this.load();
     if (latest.room) await this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL);

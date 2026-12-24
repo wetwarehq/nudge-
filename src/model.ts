@@ -15,7 +15,7 @@ export type RoomRecord = {
   expiresAt: number;
   agentKeyHash: string;
   joinTokenHash: string;
-  linear: LinearConfig;
+  linear?: LinearConfig;
   createdAt: number;
   lastSyncAt: number;
   warnings: string[];
@@ -52,11 +52,14 @@ export type RoomState = {
   room: RoomRecord | null;
   phones: Record<string, PhoneState>;
   todos: Todo[];
+  linearTodos: Todo[];
+  agentTodos: Todo[];
+  linearWarnings: string[];
   nudges: NudgeRecord[];
   lastNudged: Record<string, number>;
   push: Record<string, PushSubscription>;
 };
 
 export function emptyRoomState(): RoomState {
-  return { room: null, phones: {}, todos: [], nudges: [], lastNudged: {}, push: {} };
+  return { room: null, phones: {}, todos: [], linearTodos: [], agentTodos: [], linearWarnings: [], nudges: [], lastNudged: {}, push: {} };
 }

@@ -11,6 +11,7 @@ import { sendWebPush } from "./push";
 const ALARM_INTERVAL = 10 * 60 * 1000;
 const MAX_PHONES = 4;
 const MAX_NUDGES = 200;
+const PHONE_STALE_MS = 7 * 24 * 60 * 60 * 1000;
 
 type SocketAttachment = { phoneId: string };
 
@@ -197,12 +198,34 @@ export class NudgeRoom extends DurableObject<Env> {
     const state = this.load();
     if (!state.room) return Response.json({ error: "not_found" }, { status: 404 });
     if (!state.phones[body.phoneId]) {
-      if (Object.keys(state.phones).length >= MAX_PHONES) return Response.json({ error: "phone_limit" }, { status: 409 });
-      state.phones[body.phoneId] = { joinedAt: Date.now(), lastSeenAt: Date.now() };
+      const now = Date.now();
+      if (
+        Object.keys(state.phones).length >= MAX_PHONES &&
+        !this.evictStalePhone(state, now)
+      ) {
+        return Response.json({ error: "phone_limit" }, { status: 409 });
+      }
+      state.phones[body.phoneId] = { joinedAt: now, lastSeenAt: now };
     }
     state.push[body.phoneId] = body.subscription;
     this.save(state);
     return Response.json({ ok: true });
+  }
+
+  private evictStalePhone(state: RoomState, now: number): boolean {
+    const connectedPhoneIds = new Set(this.connectedPhoneIds());
+    const oldest = Object.entries(state.phones)
+      .filter(
+        ([phoneId, phone]) =>
+          !connectedPhoneIds.has(phoneId) &&
+          Number.isFinite(phone.lastSeenAt) &&
+          phone.lastSeenAt < now - PHONE_STALE_MS,
+      )
+      .sort(([, first], [, second]) => first.lastSeenAt - second.lastSeenAt)[0];
+    if (!oldest) return false;
+    delete state.phones[oldest[0]];
+    delete state.push[oldest[0]];
+    return true;
   }
 
   private async deletePushSubscription(request: Request): Promise<Response> {
@@ -290,8 +313,12 @@ export class NudgeRoom extends DurableObject<Env> {
     }
     const attached = this.phoneIdFor(socket);
     if (parsed.type === "hello") {
-      const existing = Object.keys(state.phones);
-      if (!state.phones[parsed.phoneId] && existing.length >= MAX_PHONES) {
+      const now = Date.now();
+      if (
+        !state.phones[parsed.phoneId] &&
+        Object.keys(state.phones).length >= MAX_PHONES &&
+        !this.evictStalePhone(state, now)
+      ) {
         socket.close(1008, "Room phone limit reached");
         return;
       }
@@ -305,7 +332,6 @@ export class NudgeRoom extends DurableObject<Env> {
         }
       }
       socket.serializeAttachment({ phoneId: parsed.phoneId } satisfies SocketAttachment);
-      const now = Date.now();
       const phone = state.phones[parsed.phoneId] ?? { joinedAt: now, lastSeenAt: now };
       phone.lastSeenAt = now;
       state.phones[parsed.phoneId] = phone;

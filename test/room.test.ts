@@ -1,7 +1,8 @@
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import app from "../src/index";
 import { buildRoomRegistration } from "../src/create-room";
+import type { RoomState } from "../src/model";
 
 const bindings = env as unknown as Env;
 const origin = "https://getwetware.xyz";
@@ -163,5 +164,84 @@ describe("room Durable Object", () => {
     expect(await publicStatus.text()).not.toContain("37.7749");
     first.close();
     second.close();
+  });
+
+  it("evicts the oldest stale offline phone and rejects when no phone is eligible", async () => {
+    const { registration, stub } = await addRoom();
+    const day = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    const open = await openSocket(registration.room.id, registration.joinToken);
+    const openMessages = received(open);
+    open.send(JSON.stringify({ type: "hello", phoneId: "phone-open" }));
+    await waitForMessage(openMessages, hasType("welcome"));
+
+    const writeState = async (mutate: (state: RoomState) => void): Promise<void> => {
+      await runInDurableObject(stub, (_instance, state) => {
+        const row = state.storage.sql.exec<{ data: string }>(
+          "SELECT data FROM room_state WHERE id = 1",
+        ).one();
+        const roomState = JSON.parse(row.data) as RoomState;
+        mutate(roomState);
+        state.storage.sql.exec(
+          "UPDATE room_state SET data = ? WHERE id = 1",
+          JSON.stringify(roomState),
+        );
+      });
+    };
+    const readState = (): Promise<RoomState> =>
+      runInDurableObject(stub, (_instance, state) => {
+        const row = state.storage.sql.exec<{ data: string }>(
+          "SELECT data FROM room_state WHERE id = 1",
+        ).one();
+        return JSON.parse(row.data) as RoomState;
+      });
+
+    await writeState((state) => {
+      state.phones["phone-open"]!.lastSeenAt = now - 20 * day;
+      state.phones["phone-oldest"] = { joinedAt: now - 12 * day, lastSeenAt: now - 12 * day };
+      state.phones["phone-stale"] = { joinedAt: now - 9 * day, lastSeenAt: now - 9 * day };
+      state.phones["phone-recent"] = { joinedAt: now - 6 * day, lastSeenAt: now - 6 * day };
+      state.push["phone-oldest"] = { endpoint: "https://push.example/oldest", keys: { p256dh: "key", auth: "auth" } };
+      state.push["phone-stale"] = { endpoint: "https://push.example/stale", keys: { p256dh: "key", auth: "auth" } };
+    });
+
+    const fresh = await openSocket(registration.room.id, registration.joinToken);
+    const freshMessages = received(fresh);
+    fresh.send(JSON.stringify({ type: "hello", phoneId: "phone-hello-new" }));
+    await waitForMessage(freshMessages, hasType("welcome"));
+    let roomState = await readState();
+    expect(roomState.phones["phone-oldest"]).toBeUndefined();
+    expect(roomState.push["phone-oldest"]).toBeUndefined();
+    expect(roomState.phones["phone-stale"]).toBeDefined();
+
+    const pushSaved = await stub.fetch(new Request("https://room/push", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        phoneId: "phone-push-new",
+        subscription: { endpoint: "https://push.example/new", keys: { p256dh: "key", auth: "auth" } },
+      }),
+    }));
+    expect(pushSaved.status).toBe(200);
+    roomState = await readState();
+    expect(roomState.phones["phone-stale"]).toBeUndefined();
+    expect(roomState.push["phone-stale"]).toBeUndefined();
+
+    const pushRejected = await stub.fetch(new Request("https://room/push", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        phoneId: "phone-push-denied",
+        subscription: { endpoint: "https://push.example/denied", keys: { p256dh: "key", auth: "auth" } },
+      }),
+    }));
+    expect(pushRejected.status).toBe(409);
+
+    const denied = await openSocket(registration.room.id, registration.joinToken);
+    denied.send(JSON.stringify({ type: "hello", phoneId: "phone-hello-denied" }));
+    await vi.waitFor(() => expect(denied.readyState).toBe(WebSocket.CLOSED), { timeout: 2_000 });
+
+    open.close();
+    fresh.close();
   });
 });

@@ -98,14 +98,6 @@ export class RTCMesh {
     }
   }
 
-  send(message: unknown): void {
-    const serialized = JSON.stringify(message);
-    for (const peer of this.peers.values()) {
-      const channel = peer.channel;
-      if (channel?.readyState === "open") channel.send(serialized);
-    }
-  }
-
   remove(phoneId: string): void {
     const peer = this.peers.get(phoneId);
     if (!peer) return;
@@ -120,11 +112,17 @@ export class RTCMesh {
   private attachDataChannel(channel: RTCDataChannel): void {
     channel.onmessage = (event) => {
       try {
-        this.onMessage(JSON.parse(String(event.data)) as unknown);
+        const message: unknown = JSON.parse(String(event.data));
+        if (
+          typeof message === "object" &&
+          message !== null &&
+          "type" in message &&
+          message.type === "presence"
+        ) this.onMessage({ type: "presence" });
       } catch {
         // Ignore malformed peer data.
       }
     };
-    channel.onopen = () => undefined;
+    channel.onopen = () => channel.send(JSON.stringify({ type: "presence" }));
   }
 }

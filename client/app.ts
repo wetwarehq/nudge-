@@ -45,7 +45,7 @@ if (root) {
     connectionLabel.textContent = text;
     connectionLabel.classList.toggle("connected", connected);
   };
-  const saveNudge = (nudge: Extract<Message, { type: "nudge" }>, relay = true): void => {
+  const saveNudge = (nudge: Extract<Message, { type: "nudge" }>): void => {
     if (nudge.roomId !== roomId) return;
     if (seen.has(nudge.id)) return;
     seen.add(nudge.id);
@@ -59,7 +59,6 @@ if (root) {
         registration.active?.postMessage({ type: "show", nudge });
       }).catch(() => undefined);
     }
-    if (relay) mesh?.send(nudge);
   };
   const drawFeed = (items: Array<{ id: string; text: string; url?: string; ts: number }>): void => {
     feed.replaceChildren();
@@ -108,10 +107,7 @@ if (root) {
     }
   };
   const onPeerData = (value: unknown): void => {
-    if (!isRecord(value)) return;
-    if (value.type === "nudge" && typeof value.id === "string" && typeof value.text === "string" && typeof value.ts === "number") {
-      saveNudge(value as Extract<Message, { type: "nudge" }>, false);
-    }
+    if (!isRecord(value) || value.type !== "presence") return;
   };
   const connect = async (): Promise<void> => {
     if (!joinToken) {
@@ -258,7 +254,7 @@ if (root) {
       event.data.roomId === roomId &&
       event.data.nudge?.roomId === roomId
     ) {
-      saveNudge(event.data.nudge as Extract<Message, { type: "nudge" }>, false);
+      saveNudge(event.data.nudge as Extract<Message, { type: "nudge" }>);
     }
   });
 }

@@ -3,6 +3,18 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { APP_JS, SW_JS } from "./client-bundle";
 import { encryptLinearKey } from "./crypto";
 import { buildRoomRegistration } from "./create-room";
+import { NUDGE_USER_AGENT } from "./http";
+import {
+  handleMcpRequest,
+  isMcpToolName,
+  MCP_INSTRUCTIONS,
+  MCP_PROTOCOL_VERSIONS,
+  MCP_TOOLS,
+  validateToolArguments,
+  type McpToolArguments,
+  type McpToolName,
+} from "./mcp";
+import { openApiDocument } from "./openapi";
 import { x402PaymentMiddleware } from "./pay";
 export { NudgeRoom } from "./room";
 type AppVariables = {
@@ -63,6 +75,10 @@ app.get(`${BASE}/llms.txt`, (c) =>
     "Cache-Control": "public, max-age=300",
     "X-Content-Type-Options": "nosniff",
   }),
+);
+
+app.get(`${BASE}/openapi.json`, (c) =>
+  c.json(openApiDocument, 200, { "Cache-Control": "public, max-age=300" }),
 );
 
 app.get(`${BASE}/.well-known/x402`, (c) => {

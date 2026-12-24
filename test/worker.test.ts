@@ -214,14 +214,25 @@ describe("Nudge Worker routes", () => {
     const listed = await call("/nudge/tools");
     expect((await listed.json() as { tools: unknown[] }).tools).toHaveLength(6);
 
+    const fetchSpy = vi.spyOn(app, "fetch");
+    const callerIp = "198.51.100.23";
     const called = await call("/nudge/tools/get_room", {
       method: "POST",
-      headers: { Authorization: `Bearer ${registration.agentKey}`, "Content-Type": "application/json" },
+      headers: {
+        Authorization: `Bearer ${registration.agentKey}`,
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": callerIp,
+      },
       body: JSON.stringify({ roomId: registration.room.id }),
     });
     expect(called.headers.get("Mcp-Method")).toBe("tools/call");
     expect(called.headers.get("Mcp-Name")).toBe("get_room");
     expect((await called.json() as { room: { id: string } }).room.id).toBe(registration.room.id);
+    const internalRequest = fetchSpy.mock.calls
+      .map(([request]) => request)
+      .find((request) => request instanceof Request &&
+        new URL(request.url).pathname === `/nudge/rooms/${registration.room.id}`);
+    expect(internalRequest?.headers.get("CF-Connecting-IP")).toBe(callerIp);
 
     for (const path of ["/nudge/mcp", "/nudge/tools/get_room"]) {
       const response = await call(path, { method: "GET" });

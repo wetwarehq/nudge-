@@ -638,6 +638,8 @@ async function invokeAgentTool(
   const headers = new Headers();
   const authorization = c.req.header("Authorization");
   if (authorization) headers.set("Authorization", authorization);
+  const clientIp = c.req.header("CF-Connecting-IP");
+  if (clientIp) headers.set("CF-Connecting-IP", clientIp);
   if (body !== undefined) headers.set("Content-Type", "application/json");
   const response = await app.fetch(new Request(new URL(path, c.req.url), {
     method,

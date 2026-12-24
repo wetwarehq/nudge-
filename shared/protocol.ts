@@ -16,6 +16,7 @@ export type ServerMessage =
   | { type: "peer-left"; phoneId: string }
   | { type: "signal"; from: string; sdp?: string; candidate?: IceCandidate }
   | { type: "nudge"; roomId: string; id: string; todoId?: string; text: string; url?: string; ts: number }
+  | { type: "history"; nudges: Array<{ id: string; todoId?: string; text: string; url?: string; ts: number }> }
   | { type: "todos"; ready: Array<{ id: string; identifier: string; title: string; url: string }> };
 
 export const MAX_MESSAGE_BYTES = 16 * 1024;

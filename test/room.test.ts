@@ -250,6 +250,38 @@ describe("room Durable Object", () => {
     socket.close();
   });
 
+  it("sends the latest 20 nudges after the welcome message", async () => {
+    const { registration, stub } = await addRoom();
+    await runInDurableObject(stub, (_instance, state) => {
+      const row = state.storage.sql.exec<{ data: string }>(
+        "SELECT data FROM room_state WHERE id = 1",
+      ).one();
+      const roomState = JSON.parse(row.data) as RoomState;
+      roomState.nudges = Array.from({ length: 21 }, (_, index) => ({
+        id: `nudge-${index + 1}`,
+        text: `Reminder ${index + 1}`,
+        ts: index + 1,
+      }));
+      state.storage.sql.exec(
+        "UPDATE room_state SET data = ? WHERE id = 1",
+        JSON.stringify(roomState),
+      );
+    });
+
+    const socket = await openSocket(registration.room.id, registration.joinToken);
+    const messages = received(socket);
+    socket.send(JSON.stringify({ type: "hello", phoneId: "phone-history" }));
+    await waitForMessage(messages, hasType("history"));
+    const welcomeIndex = messages.findIndex((message) => hasType("welcome")(message));
+    const historyIndex = messages.findIndex((message) => hasType("history")(message));
+    expect(historyIndex).toBeGreaterThan(welcomeIndex);
+    const history = messages[historyIndex] as { nudges: Array<{ id: string }> };
+    expect(history.nudges.map((nudge) => nudge.id)).toEqual(
+      Array.from({ length: 20 }, (_, index) => `nudge-${index + 2}`),
+    );
+    socket.close();
+  });
+
   it("evicts the oldest stale offline phone and rejects when no phone is eligible", async () => {
     const { registration, stub } = await addRoom();
     const day = 24 * 60 * 60 * 1000;

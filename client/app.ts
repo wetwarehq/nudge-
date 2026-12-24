@@ -7,6 +7,7 @@ type Message =
   | { type: "peer-left"; phoneId: string }
   | { type: "signal"; from: string; sdp?: string; candidate?: RTCIceCandidateInit }
   | { type: "nudge"; roomId: string; id: string; todoId?: string; text: string; url?: string; ts: number }
+  | { type: "history"; nudges: Array<{ id: string; todoId?: string; text: string; url?: string; ts: number }> }
   | { type: "todos"; ready: Array<{ id: string; identifier: string; title: string; url: string }> };
 
 const root = document.querySelector<HTMLElement>("#app");
@@ -46,7 +47,7 @@ if (root) {
     connectionLabel.textContent = text;
     connectionLabel.classList.toggle("connected", connected);
   };
-  const saveNudge = (nudge: Extract<Message, { type: "nudge" }>): void => {
+  const saveNudge = (nudge: Extract<Message, { type: "nudge" }>, notify = true): void => {
     if (nudge.roomId !== roomId) return;
     if (seen.has(nudge.id)) return;
     seen.add(nudge.id);
@@ -55,7 +56,7 @@ if (root) {
     const next = [entry, ...items.filter((item) => item.id !== nudge.id)].slice(0, 50);
     localStorage.setItem(feedKey, JSON.stringify(next));
     drawFeed(next);
-    if ("serviceWorker" in navigator) {
+    if (notify && "serviceWorker" in navigator) {
       void navigator.serviceWorker.ready.then((registration) => {
         registration.active?.postMessage({ type: "show", nudge });
       }).catch(() => undefined);
@@ -164,6 +165,10 @@ if (root) {
           }, onPeerData);
           for (const peerId of incoming.peers) mesh.add(peerId);
           heartbeat?.flush();
+        } else if (incoming.type === "history") {
+          for (const nudge of incoming.nudges) {
+            saveNudge({ type: "nudge", roomId, ...nudge }, false);
+          }
         } else if (incoming.type === "peer-joined") {
           mesh?.add(incoming.phoneId);
         } else if (incoming.type === "peer-left") {
@@ -291,7 +296,7 @@ if (root) {
       event.data.roomId === roomId &&
       event.data.nudge?.roomId === roomId
     ) {
-      saveNudge(event.data.nudge as Extract<Message, { type: "nudge" }>);
+      saveNudge(event.data.nudge as Extract<Message, { type: "nudge" }>, false);
     }
   });
 }

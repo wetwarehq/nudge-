@@ -357,6 +357,7 @@ export class NudgeRoom extends DurableObject<Env> {
         peers: this.connectedPhoneIds().filter((phoneId) => phoneId !== parsed.phoneId),
         iceServers: await this.iceServers(),
       });
+      this.send(socket, { type: "history", nudges: state.nudges.slice(-20) });
       this.sendTodosTo(socket, state.todos);
       this.broadcast({ type: "peer-joined", phoneId: parsed.phoneId }, parsed.phoneId);
       return;

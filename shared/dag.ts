@@ -21,7 +21,7 @@ export function buildDag(input: Todo[]): Dag {
 
   for (const todo of byId.values()) {
     todo.dependsOn = todo.dependsOn.filter((dependency) => {
-      if (byId.has(dependency)) return true;
+      if (byId.has(dependency) || dependency.startsWith("external:")) return true;
       warnings.push(`unknown_dependency:${todo.identifier}:${dependency}`);
       return false;
     });
@@ -40,7 +40,9 @@ export function buildDag(input: Todo[]): Dag {
     }
     visiting.add(id);
     stack.push(id);
-    for (const dependency of byId.get(id)?.dependsOn ?? []) visit(dependency);
+    for (const dependency of byId.get(id)?.dependsOn ?? []) {
+      if (byId.has(dependency)) visit(dependency);
+    }
     stack.pop();
     visiting.delete(id);
     visited.add(id);
@@ -63,6 +65,6 @@ export function readySet(todos: Todo[]): Todo[] {
     (todo) =>
       !todo.done &&
       !todo.blocked &&
-      todo.dependsOn.every((dependency) => !open.has(dependency)),
+      todo.dependsOn.every((dependency) => !dependency.startsWith("external:") && !open.has(dependency)),
   );
 }

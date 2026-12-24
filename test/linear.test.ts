@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { syncLinear, LinearUnauthorizedError } from "../src/linear";
+import { readySet } from "../shared/dag";
 import type { LinearConfig } from "../src/model";
 
 const config: LinearConfig = {
@@ -15,8 +16,9 @@ function issue(
     identifier: string;
     title: string;
     parent?: { id: string } | null;
-    children?: Array<{ id: string }>;
-    inverseRelations?: Array<{ type: string; issue: { id: string } }>;
+    children?: Array<{ id: string; state?: { type: string } }>;
+    relations?: Array<{ type: string; relatedIssue: { id: string; state?: { type: string } } }>;
+    inverseRelations?: Array<{ type: string; issue: { id: string; state?: { type: string } } }>;
     description?: string;
   },
 ) {
@@ -29,9 +31,19 @@ function issue(
     description: options.description ?? "",
     state: { type: "started" },
     parent: options.parent ?? null,
-    children: { nodes: options.children ?? [] },
-    relations: { nodes: [] },
-    inverseRelations: { nodes: options.inverseRelations ?? [] },
+    children: { nodes: (options.children ?? []).map((child) => ({ ...child, state: child.state ?? { type: "started" } })) },
+    relations: {
+      nodes: (options.relations ?? []).map((relation) => ({
+        ...relation,
+        relatedIssue: { ...relation.relatedIssue, state: relation.relatedIssue.state ?? { type: "started" } },
+      })),
+    },
+    inverseRelations: {
+      nodes: (options.inverseRelations ?? []).map((relation) => ({
+        ...relation,
+        issue: { ...relation.issue, state: relation.issue.state ?? { type: "started" } },
+      })),
+    },
     team: { key: "ENG" },
     project: { id: "project-1" },
     labels: { nodes: [{ name: "Field" }] },
@@ -64,6 +76,34 @@ describe("Linear sync", () => {
     expect(mappedParent?.dependsOn).toEqual(["child"]);
     expect(mappedChild?.place).toEqual({ lat: 37.7749, lng: -122.4194, radiusM: 250 });
     expect(result.warnings).toEqual([]);
+  });
+
+  it("keeps open external blockers and children unfinished but ignores completed ones", async () => {
+    const open = issue("open", {
+      identifier: "ENG-3",
+      title: "Wait for external work",
+      inverseRelations: [{ type: "blocks", issue: { id: "external-blocker", state: { type: "started" } } }],
+      children: [{ id: "external-child", state: { type: "unstarted" } }],
+      relations: [{ type: "blocks", relatedIssue: { id: "related", state: { type: "started" } } }],
+    });
+    const closed = issue("closed", {
+      identifier: "ENG-4",
+      title: "Proceed after closed work",
+      inverseRelations: [{ type: "blocks", issue: { id: "completed-blocker", state: { type: "completed" } } }],
+      children: [{ id: "canceled-child", state: { type: "canceled" } }],
+    });
+    const result = await syncLinear(
+      "linear-test-key",
+      config,
+      async () => new Response(JSON.stringify({
+        data: { issues: { nodes: [open, closed], pageInfo: { hasNextPage: false, endCursor: null } } },
+      }), { status: 200 }),
+    );
+    const openTodo = result.todos.find((todo) => todo.id === "open");
+    const closedTodo = result.todos.find((todo) => todo.id === "closed");
+    expect(openTodo?.dependsOn).toEqual(["external:external-blocker", "external:external-child"]);
+    expect(closedTodo?.dependsOn).toEqual([]);
+    expect(readySet(result.todos).map((todo) => todo.id)).toEqual(["closed"]);
   });
 
   it("keeps 401 distinct so the room can retain the last successful todo snapshot", async () => {

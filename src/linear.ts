@@ -10,9 +10,9 @@ type LinearIssue = {
   description?: string | null;
   state: { type: string };
   parent?: { id: string } | null;
-  children: { nodes: Array<{ id: string }> };
-  relations: { nodes: Array<{ type: string; relatedIssue: { id: string } }> };
-  inverseRelations: { nodes: Array<{ type: string; issue: { id: string } }> };
+  children: { nodes: Array<{ id: string; state: { type: string } }> };
+  relations: { nodes: Array<{ type: string; relatedIssue: { id: string; state: { type: string } } }> };
+  inverseRelations: { nodes: Array<{ type: string; issue: { id: string; state: { type: string } } }> };
   team: { key: string };
   project?: { id: string } | null;
   labels: { nodes: Array<{ name: string }> };
@@ -24,9 +24,9 @@ const QUERY = `query NudgeIssues($after: String) {
       id identifier title url dueDate description
       state { type }
       parent { id }
-      children { nodes { id } }
-      relations { nodes { type relatedIssue { id } } }
-      inverseRelations { nodes { type issue { id } } }
+      children { nodes { id state { type } } }
+      relations { nodes { type relatedIssue { id state { type } } } }
+      inverseRelations { nodes { type issue { id state { type } } } }
       team { key }
       project { id }
       labels { nodes { name } }
@@ -51,6 +51,10 @@ function matchesFilters(issue: LinearIssue, config: LinearConfig): boolean {
     return false;
   }
   return true;
+}
+
+function isDoneState(type: string): boolean {
+  return ["completed", "canceled"].includes(type.toLowerCase());
 }
 
 export async function syncLinear(
@@ -85,12 +89,20 @@ export async function syncLinear(
   const todos: Todo[] = selected.map((issue) => {
     const dependencies = new Set<string>();
     for (const relation of issue.inverseRelations.nodes) {
-      if (relation.type.toLowerCase() === "blocks" && selectedIds.has(relation.issue.id)) {
-        dependencies.add(relation.issue.id);
+      if (relation.type.toLowerCase() === "blocks") {
+        if (selectedIds.has(relation.issue.id)) {
+          dependencies.add(relation.issue.id);
+        } else if (!isDoneState(relation.issue.state.type)) {
+          dependencies.add(`external:${relation.issue.id}`);
+        }
       }
     }
     for (const child of issue.children.nodes) {
-      if (selectedIds.has(child.id)) dependencies.add(child.id);
+      if (selectedIds.has(child.id)) {
+        dependencies.add(child.id);
+      } else if (!isDoneState(child.state.type)) {
+        dependencies.add(`external:${child.id}`);
+      }
     }
     return {
       id: issue.id,

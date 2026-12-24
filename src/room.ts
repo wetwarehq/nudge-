@@ -426,19 +426,33 @@ export class NudgeRoom extends DurableObject<Env> {
     const matches = matchEnv(env, readySet(state.todos), Date.now(), room.timezone, state.lastNudged);
     const eligible = source === "heartbeat" ? matches : matches.filter((match) => match.reason !== "near");
     if (eligible.length === 0) return;
-    const selected: Array<{ match: Match; todo?: Todo }> = [];
+    const hasDeliveryTarget = (current: RoomState): boolean =>
+      Object.keys(current.push).length > 0 ||
+      this.openSockets().some((socket) => this.phoneIdFor(socket) !== null);
+    if (!hasDeliveryTarget(state)) return;
+    const selected: Array<{ match: Match; todo?: Todo; previousLastNudged?: number }> = [];
     const now = Date.now();
     for (const match of eligible) {
       if (now - (state.lastNudged[match.todoId] ?? 0) < 6 * 60 * 60 * 1000) continue;
+      const previousLastNudged = state.lastNudged[match.todoId];
       state.lastNudged[match.todoId] = now;
-      selected.push({ match, todo: state.todos.find((todo) => todo.id === match.todoId) });
+      selected.push({ match, todo: state.todos.find((todo) => todo.id === match.todoId), previousLastNudged });
     }
     this.save(state);
-    for (const { match, todo } of selected) {
+    for (const { match, todo, previousLastNudged } of selected) {
       const distance = env.lat !== undefined && env.lng !== undefined && todo?.place
         ? Math.round(haversine(env.lat, env.lng, todo.place.lat, todo.place.lng))
         : undefined;
       const text = await nudgeText(todo, match.reason, distance, this.env);
+      const latest = this.load();
+      if (!hasDeliveryTarget(latest)) {
+        if (latest.lastNudged[match.todoId] === now) {
+          if (previousLastNudged === undefined) delete latest.lastNudged[match.todoId];
+          else latest.lastNudged[match.todoId] = previousLastNudged;
+          this.save(latest);
+        }
+        continue;
+      }
       const nudge: NudgeRecord = {
         id: crypto.randomUUID(),
         todoId: match.todoId,

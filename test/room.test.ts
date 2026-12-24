@@ -212,6 +212,41 @@ describe("room Durable Object", () => {
     expect((await status.json() as { todosCount: number }).todosCount).toBe(0);
   });
 
+  it("does not consume the nudge cooldown when there is no delivery target", async () => {
+    const { registration, stub } = await addRoom();
+    const dueDate = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? new URL(input) : new URL(input instanceof URL ? input : input.url);
+      if (url.hostname === "api.linear.app") {
+        return new Response(JSON.stringify({
+          data: { issues: { nodes: [{ ...issue(), dueDate }], pageInfo: { hasNextPage: false, endCursor: null } } },
+        }), { status: 200 });
+      }
+      if (url.hostname === "openrouter.ai") {
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: "The parcel is overdue." } }],
+        }), { status: 200 });
+      }
+      return new Response(null, { status: 500 });
+    });
+
+    const withoutTarget = await stub.fetch(new Request("https://room/sync", { method: "POST" }));
+    expect(withoutTarget.status).toBe(200);
+    const emptyLog = await stub.fetch("https://room/log?limit=10");
+    expect((await emptyLog.json() as { nudges: unknown[] }).nudges).toHaveLength(0);
+
+    const socket = await openSocket(registration.room.id, registration.joinToken);
+    const messages = received(socket);
+    socket.send(JSON.stringify({ type: "hello", phoneId: "phone-ready" }));
+    await waitForMessage(messages, hasType("welcome"));
+    const withTarget = await stub.fetch(new Request("https://room/sync", { method: "POST" }));
+    expect(withTarget.status).toBe(200);
+    await waitForMessage(messages, hasType("nudge"));
+    const log = await stub.fetch("https://room/log?limit=10");
+    expect((await log.json() as { nudges: unknown[] }).nudges).toHaveLength(1);
+    socket.close();
+  });
+
   it("evicts the oldest stale offline phone and rejects when no phone is eligible", async () => {
     const { registration, stub } = await addRoom();
     const day = 24 * 60 * 60 * 1000;

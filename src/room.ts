@@ -139,7 +139,7 @@ export class NudgeRoom extends DurableObject<Env> {
         }, null),
       },
       todosCount: state.todos.length,
-      ready: readySet(state.todos).map((todo) => this.publicTodo(todo)),
+      ready: this.publicReadyTodos(state.todos),
       warnings: room.warnings,
       sources: { linear: Boolean(room.linear), agentTodos: state.agentTodos.length },
     };
@@ -217,7 +217,7 @@ export class NudgeRoom extends DurableObject<Env> {
     await this.matchAndDeliver({}, "sync");
     return Response.json({
       todosCount: state.todos.length,
-      ready: readySet(state.todos).map((todo) => this.publicTodo(todo)),
+      ready: this.publicReadyTodos(state.todos),
       warnings: state.room.warnings,
     });
   }
@@ -312,7 +312,7 @@ export class NudgeRoom extends DurableObject<Env> {
       return Response.json({
         source: "agent",
         todosCount: original.todos.length,
-        ready: readySet(original.todos).map((todo) => this.publicTodo(todo)),
+        ready: this.publicReadyTodos(original.todos),
         warnings: room.warnings,
       });
     }
@@ -627,11 +627,28 @@ export class NudgeRoom extends DurableObject<Env> {
   }
 
   private broadcastTodos(todos: Todo[]): void {
-    this.broadcast({ type: "todos", ready: readySet(todos).map((todo) => this.publicTodo(todo)) });
+    this.broadcast({ type: "todos", ready: this.publicReadyTodos(todos) });
   }
 
   private sendTodosTo(socket: WebSocket, todos: Todo[]): void {
-    this.send(socket, { type: "todos", ready: readySet(todos).map((todo) => this.publicTodo(todo)) });
+    this.send(socket, { type: "todos", ready: this.publicReadyTodos(todos) });
+  }
+
+  private publicReadyTodos(todos: Todo[]): Array<{ id: string; identifier: string; title: string; url: string }> {
+    return readySet(todos)
+      .map((todo, index) => ({ todo, index }))
+      .sort((left, right) => {
+        const priority = (todo: Todo): number => todo.dueDate !== undefined ? 0 : todo.place ? 1 : 2;
+        const leftPriority = priority(left.todo);
+        const rightPriority = priority(right.todo);
+        const priorityDifference = leftPriority - rightPriority;
+        if (priorityDifference !== 0) return priorityDifference;
+        if (leftPriority === 0 && left.todo.dueDate !== right.todo.dueDate) {
+          return left.todo.dueDate!.localeCompare(right.todo.dueDate!);
+        }
+        return left.index - right.index;
+      })
+      .map(({ todo }) => this.publicTodo(todo));
   }
 
   private publicTodo(todo: Todo): { id: string; identifier: string; title: string; url: string } {

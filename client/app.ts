@@ -1,3 +1,4 @@
+import { isRoomFullClose } from "./connection";
 import { startHeartbeat, type Heartbeat } from "./heartbeat";
 import { RTCMesh } from "./rtc";
 
@@ -149,7 +150,6 @@ if (root) {
       replaceSocket(nextSocket);
       nextSocket.onopen = () => {
         if (socket !== nextSocket) return;
-        retry = 0;
         setStatus("Connected", true);
         nextSocket.send(JSON.stringify({ type: "hello", phoneId }));
       };
@@ -162,6 +162,7 @@ if (root) {
           return;
         }
         if (incoming.type === "welcome") {
+          retry = 0;
           mesh?.close();
           mesh = new RTCMesh(phoneId!, incoming.iceServers.length ? incoming.iceServers : ice.iceServers, (signal) => {
             if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(signal));
@@ -184,10 +185,17 @@ if (root) {
           drawTodos(incoming.ready);
         }
       };
-      nextSocket.onclose = () => {
+      nextSocket.onclose = (event: CloseEvent) => {
         if (socket !== nextSocket) return;
-        setStatus("Reconnecting");
         mesh?.close();
+        if (isRoomFullClose(event)) {
+          stopped = true;
+          setStatus("Room full");
+          message.textContent = "This room already has 4 phones. Close Nudge on another phone and tap Start.";
+          startButton.disabled = false;
+          return;
+        }
+        setStatus("Reconnecting");
         if (!stopped) window.setTimeout(() => void connect(), Math.min(30_000, 1_000 * 2 ** retry++));
       };
       nextSocket.onerror = () => {

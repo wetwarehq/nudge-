@@ -173,7 +173,6 @@ if (root) {
   const sendHeartbeat = (heartbeat: Heartbeat): void => {
     if (document.visibilityState !== "visible") return;
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(heartbeat));
-    mesh?.send(heartbeat);
   };
   const subscribePush = async (): Promise<void> => {
     if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window) || Notification.permission !== "granted") return;

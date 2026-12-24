@@ -40,6 +40,7 @@ if (root) {
   let heartbeat: ReturnType<typeof startHeartbeat> | null = null;
   let retry = 0;
   let stopped = false;
+  let connecting = false;
 
   const setStatus = (text: string, connected = false): void => {
     connectionLabel.textContent = text;
@@ -109,6 +110,17 @@ if (root) {
   const onPeerData = (value: unknown): void => {
     if (!isRecord(value) || value.type !== "presence") return;
   };
+  const replaceSocket = (next: WebSocket): void => {
+    const previous = socket;
+    if (previous) {
+      previous.onclose = null;
+      previous.onmessage = null;
+      previous.onopen = null;
+      previous.onerror = null;
+      previous.close();
+    }
+    socket = next;
+  };
   const connect = async (): Promise<void> => {
     if (!joinToken) {
       setStatus("Invite needed");
@@ -116,6 +128,12 @@ if (root) {
       startButton.disabled = true;
       return;
     }
+    if (
+      connecting ||
+      socket?.readyState === WebSocket.OPEN ||
+      socket?.readyState === WebSocket.CONNECTING
+    ) return;
+    connecting = true;
     stopped = false;
     setStatus("Connecting");
     try {
@@ -123,13 +141,16 @@ if (root) {
       if (iceResponse.status === 410) throw new Error("This room has expired.");
       if (!iceResponse.ok) throw new Error("Could not join this room. Check the invite and try again.");
       const ice = await iceResponse.json() as { iceServers: RTCIceServer[] };
-      socket = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/nudge/r/${encodeURIComponent(roomId)}/ws?k=${encodeURIComponent(joinToken)}`);
-      socket.onopen = () => {
+      const nextSocket = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/nudge/r/${encodeURIComponent(roomId)}/ws?k=${encodeURIComponent(joinToken)}`);
+      replaceSocket(nextSocket);
+      nextSocket.onopen = () => {
+        if (socket !== nextSocket) return;
         retry = 0;
         setStatus("Connected", true);
-        socket?.send(JSON.stringify({ type: "hello", phoneId }));
+        nextSocket.send(JSON.stringify({ type: "hello", phoneId }));
       };
-      socket.onmessage = (event: MessageEvent<string>) => {
+      nextSocket.onmessage = (event: MessageEvent<string>) => {
+        if (socket !== nextSocket) return;
         let incoming: Message;
         try {
           incoming = JSON.parse(event.data) as Message;
@@ -155,16 +176,21 @@ if (root) {
           drawTodos(incoming.ready);
         }
       };
-      socket.onclose = () => {
+      nextSocket.onclose = () => {
+        if (socket !== nextSocket) return;
         setStatus("Reconnecting");
         mesh?.close();
         if (!stopped) window.setTimeout(() => void connect(), Math.min(30_000, 1_000 * 2 ** retry++));
       };
-      socket.onerror = () => setStatus("Connection issue");
+      nextSocket.onerror = () => {
+        if (socket === nextSocket) setStatus("Connection issue");
+      };
     } catch (error) {
       setStatus("Offline");
       message.textContent = error instanceof Error ? error.message : "Could not connect.";
       if (!stopped) window.setTimeout(() => void connect(), Math.min(30_000, 1_000 * 2 ** retry++));
+    } finally {
+      connecting = false;
     }
   };
   const sendHeartbeat = (heartbeat: Heartbeat): boolean => {
@@ -207,6 +233,11 @@ if (root) {
   }
   if (!/iPad|iPhone|iPod/u.test(navigator.userAgent)) document.querySelector("#install-hint")?.remove();
   startButton.addEventListener("click", async () => {
+    if (
+      connecting ||
+      socket?.readyState === WebSocket.OPEN ||
+      socket?.readyState === WebSocket.CONNECTING
+    ) return;
     startButton.disabled = true;
     message.textContent = "Connecting to your room…";
     try {

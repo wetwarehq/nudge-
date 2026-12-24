@@ -207,6 +207,11 @@ describe("Nudge Worker routes", () => {
     const httpToolRequest = toolSchema?.requestBody?.content?.["application/json"]?.schema;
     expect(httpToolRequest?.oneOf).toBeUndefined();
     expect(httpToolRequest?.anyOf).toHaveLength(7);
+    const sendNudgePath = spec.paths["/nudge/tools/send_nudge"]?.post;
+    const sendNudgeRequest = sendNudgePath?.requestBody?.content?.["application/json"]?.schema;
+    expect(sendNudgePath?.operationId).toBe("callNudgeSendNudge");
+    expect(sendNudgeRequest?.$ref).toBe("#/components/schemas/McpSendNudgeArguments");
+    expect(spec.components.schemas.McpSendNudgeArguments?.required).toEqual(["roomId", "text"]);
   });
 
   it("lists stateless MCP tools with strict schemas and negotiates protocol versions", async () => {

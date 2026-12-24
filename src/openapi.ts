@@ -31,6 +31,26 @@ const joinTokenParameter = {
 const bearerSecurity = [{ BearerAuth: [] }];
 const phoneSecurity = [{ PhoneJoinToken: [] }];
 
+const toolCallOperation = (operationId: string, summary: string, schemaName: string) => ({
+  operationId,
+  summary,
+  security: bearerSecurity,
+  requestBody: {
+    required: true,
+    content: {
+      "application/json": {
+        schema: { $ref: `#/components/schemas/${schemaName}` },
+      },
+    },
+  },
+  responses: {
+    "200": { description: "Tool result", content: { "application/json": { schema: jsonObject } } },
+    "401": errorResponse,
+    "404": errorResponse,
+    "422": errorResponse,
+  },
+});
+
 export const openApiDocument = {
   openapi: "3.1.0",
   info: {
@@ -109,6 +129,27 @@ export const openApiDocument = {
           "200": { description: "Tool definitions", content: { "application/json": { schema: jsonObject } } },
         },
       },
+    },
+    "/nudge/tools/get_room": {
+      post: toolCallOperation("callNudgeGetRoom", "Get room status", "McpGetRoomArguments"),
+    },
+    "/nudge/tools/sync_room": {
+      post: toolCallOperation("callNudgeSyncRoom", "Sync room todos", "McpSyncRoomArguments"),
+    },
+    "/nudge/tools/set_todos": {
+      post: toolCallOperation("callNudgeSetTodos", "Replace agent todos", "McpSetTodosArguments"),
+    },
+    "/nudge/tools/send_nudge": {
+      post: toolCallOperation("callNudgeSendNudge", "Send a room nudge", "McpSendNudgeArguments"),
+    },
+    "/nudge/tools/get_log": {
+      post: toolCallOperation("callNudgeGetLog", "Get the nudge log", "McpGetLogArguments"),
+    },
+    "/nudge/tools/update_room": {
+      post: toolCallOperation("callNudgeUpdateRoom", "Update room settings", "McpUpdateRoomArguments"),
+    },
+    "/nudge/tools/delete_room": {
+      post: toolCallOperation("callNudgeDeleteRoom", "Delete a room", "McpDeleteRoomArguments"),
     },
     "/nudge/tools/{name}": {
       post: {

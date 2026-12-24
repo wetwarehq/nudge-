@@ -1,4 +1,5 @@
 import { decodeBase64Url, encodeBase64Url, toArrayBuffer } from "./crypto";
+import { NUDGE_USER_AGENT } from "./http";
 import type { PushSubscription } from "./model";
 
 const encoder = new TextEncoder();
@@ -147,6 +148,7 @@ export async function sendWebPush(
       "Content-Encoding": "aes128gcm",
       "Content-Type": "application/octet-stream",
       TTL: "86400",
+      "User-Agent": NUDGE_USER_AGENT,
     },
     body: toArrayBuffer(body),
     redirect: "manual",

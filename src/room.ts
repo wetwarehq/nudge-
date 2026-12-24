@@ -4,6 +4,7 @@ import { matchEnv, type Match } from "../shared/match";
 import { parsePhoneMessage, type ServerMessage } from "../shared/protocol";
 import { nudgeText } from "./agent";
 import { constantTimeHashMatch, decryptLinearKey, randomToken } from "./crypto";
+import { NUDGE_USER_AGENT } from "./http";
 import { LinearUnauthorizedError, syncLinear } from "./linear";
 import { emptyRoomState, type NudgeRecord, type PhoneState, type RoomRecord, type RoomState, type PushSubscription } from "./model";
 import { sendWebPush } from "./push";
@@ -513,6 +514,7 @@ export class NudgeRoom extends DurableObject<Env> {
           headers: {
             Authorization: `Bearer ${this.env.TURN_KEY_API_TOKEN}`,
             "Content-Type": "application/json",
+            "User-Agent": NUDGE_USER_AGENT,
           },
           body: JSON.stringify({ ttl: 86400 }),
           signal: AbortSignal.timeout(5_000),

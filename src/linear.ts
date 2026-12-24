@@ -1,4 +1,5 @@
 import { buildDag, type Todo } from "../shared/dag";
+import { NUDGE_USER_AGENT } from "./http";
 import type { LinearConfig, RoomRecord } from "./model";
 
 type LinearIssue = {
@@ -76,7 +77,11 @@ export async function syncLinear(
     };
     const response = await fetcher("https://api.linear.app/graphql", {
       method: "POST",
-      headers: { Authorization: apiKey, "Content-Type": "application/json" },
+      headers: {
+        Authorization: apiKey,
+        "Content-Type": "application/json",
+        "User-Agent": NUDGE_USER_AGENT,
+      },
       body: JSON.stringify({ query, variables }),
     });
     if (response.status === 401) throw new LinearUnauthorizedError();

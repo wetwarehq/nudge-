@@ -352,7 +352,11 @@ app.get(`${BASE}/r/:id/ice`, rateLimit("phone-ice"), async (c) => {
         `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(c.env.TURN_KEY_ID)}/credentials/generate-ice-servers`,
         {
           method: "POST",
-          headers: { Authorization: `Bearer ${c.env.TURN_KEY_API_TOKEN}`, "Content-Type": "application/json" },
+          headers: {
+            Authorization: `Bearer ${c.env.TURN_KEY_API_TOKEN}`,
+            "Content-Type": "application/json",
+            "User-Agent": NUDGE_USER_AGENT,
+          },
           body: JSON.stringify({ ttl: 86400 }),
           signal: AbortSignal.timeout(5_000),
         },

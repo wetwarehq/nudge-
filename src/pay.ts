@@ -3,6 +3,7 @@ import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { ExactSvmScheme } from "@x402/svm/exact/server";
 import { paymentMiddleware, x402ResourceServer } from "@x402/hono";
 import type { MiddlewareHandler } from "hono";
+import { NUDGE_USER_AGENT } from "./http";
 
 type PaymentEnv = Pick<
   Env,
@@ -36,7 +37,16 @@ export function x402PaymentMiddleware(
   const cached = x402Payments.get(key);
   if (cached) return cached;
   const server = new x402ResourceServer(
-    new HTTPFacilitatorClient({ url: env.FACILITATOR_URL, timeoutMs: 30_000 }),
+    new HTTPFacilitatorClient({
+      url: env.FACILITATOR_URL,
+      timeoutMs: 30_000,
+      createAuthHeaders: async () => ({
+        verify: { "User-Agent": NUDGE_USER_AGENT },
+        settle: { "User-Agent": NUDGE_USER_AGENT },
+        supported: { "User-Agent": NUDGE_USER_AGENT },
+        bazaar: { "User-Agent": NUDGE_USER_AGENT },
+      }),
+    }),
   )
     .register(env.EVM_NETWORK as `${string}:${string}`, new ExactEvmScheme())
     .register(env.SVM_NETWORK as `${string}:${string}`, new ExactSvmScheme());

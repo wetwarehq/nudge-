@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { syncLinear, LinearUnauthorizedError } from "../src/linear";
+import { NUDGE_USER_AGENT } from "../src/http";
 import { readySet } from "../shared/dag";
 import type { LinearConfig } from "../src/model";
 
@@ -51,6 +52,17 @@ function issue(
 }
 
 describe("Linear sync", () => {
+  it("identifies outbound Linear requests with the service User-Agent", async () => {
+    let requestHeaders: Headers | undefined;
+    await syncLinear("linear-test-key", config, async (_input, init) => {
+      requestHeaders = new Headers(init?.headers);
+      return new Response(JSON.stringify({
+        data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
+      }), { status: 200 });
+    });
+    expect(requestHeaders?.get("User-Agent")).toBe(NUDGE_USER_AGENT);
+  });
+
   it("maps blocker edges, parent children and location markers into the todo DAG", async () => {
     const parent = issue("parent", {
       identifier: "ENG-1",

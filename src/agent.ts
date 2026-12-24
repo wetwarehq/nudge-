@@ -1,5 +1,6 @@
 import type { Match } from "../shared/match";
 import type { Todo } from "../shared/dag";
+import { NUDGE_USER_AGENT } from "./http";
 
 export async function nudgeText(
   todo: Todo | undefined,
@@ -26,6 +27,7 @@ export async function nudgeText(
       headers: {
         Authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
         "Content-Type": "application/json",
+        "User-Agent": NUDGE_USER_AGENT,
       },
       body: JSON.stringify({
         model: env.NUDGE_MODEL,

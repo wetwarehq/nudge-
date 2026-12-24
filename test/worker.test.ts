@@ -288,6 +288,9 @@ describe("Nudge Worker routes", () => {
     const room = await addRoom();
     const agent = await call(`/nudge/rooms/${room.registration.room.id}`);
     expect(agent.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(agent.headers.get("Access-Control-Expose-Headers")).toBe(
+      "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Link",
+    );
     expect(agent.headers.get("Link")).toBe(
       '</nudge/openapi.json>; rel="service-desc", </nudge/llms.txt>; rel="describedby", </nudge/.well-known/x402>; rel="payment"',
     );
@@ -336,6 +339,10 @@ describe("Nudge Worker routes", () => {
     }));
     expect(unpaid.status).toBe(402);
     expect(unpaid.headers.get("Cache-Control")).toBe("no-store");
+    expect(unpaid.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(unpaid.headers.get("Access-Control-Expose-Headers")).toBe(
+      "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Link",
+    );
     const paymentRequiredHeader = unpaid.headers.get("payment-required");
     expect(paymentRequiredHeader).toBeTruthy();
     const paymentRequired = JSON.parse(atob(paymentRequiredHeader ?? "")) as {

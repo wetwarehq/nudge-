@@ -99,8 +99,13 @@ app.use("*", async (c, next) => {
   const response = c.res;
   const headers = new Headers(response.headers);
   for (const [name, value] of Object.entries(securityHeaders)) headers.set(name, value);
-  if (!isPhonePath(path) && headers.get("Content-Type")?.toLowerCase().includes("application/json")) {
+  if (
+    !isPhonePath(path) &&
+    !assetPaths.has(path) &&
+    (headers.get("Content-Type")?.toLowerCase().includes("application/json") || response.status === 402)
+  ) {
     headers.set("Access-Control-Allow-Origin", "*");
+    headers.set("Access-Control-Expose-Headers", corsExposedHeaders);
   }
   if (shouldAddServiceLinks(path)) headers.set("Link", serviceLinks);
   if (

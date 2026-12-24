@@ -124,7 +124,7 @@ export const openApiDocument = {
           content: {
             "application/json": {
               schema: {
-                oneOf: [
+                anyOf: [
                   { $ref: "#/components/schemas/McpGetRoomArguments" },
                   { $ref: "#/components/schemas/McpSyncRoomArguments" },
                   { $ref: "#/components/schemas/McpSendNudgeArguments" },
@@ -550,7 +550,7 @@ export const openApiDocument = {
               },
               name: { type: "string", enum: ["get_room", "sync_room", "send_nudge", "get_log", "update_room", "delete_room"] },
               arguments: {
-                oneOf: [
+                anyOf: [
                   { $ref: "#/components/schemas/McpGetRoomArguments" },
                   { $ref: "#/components/schemas/McpSyncRoomArguments" },
                   { $ref: "#/components/schemas/McpSendNudgeArguments" },

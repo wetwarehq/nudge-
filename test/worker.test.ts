@@ -100,9 +100,24 @@ describe("Nudge Worker routes", () => {
   it("documents every registered non-asset route with unique OpenAPI operation IDs", async () => {
     const response = await call("/nudge/openapi.json");
     expect(response.status).toBe(200);
+    type SchemaNode = {
+      oneOf?: unknown[];
+      anyOf?: Array<{ $ref?: string }>;
+      required?: string[];
+      pattern?: string;
+      enum?: string[];
+      type?: string;
+      properties?: Record<string, SchemaNode>;
+    };
     const spec = await response.json() as {
       openapi: string;
-      paths: Record<string, Record<string, { operationId?: string }>>;
+      paths: Record<string, Record<string, {
+        operationId?: string;
+        requestBody?: { content?: Record<string, { schema?: SchemaNode }> };
+      }>>;
+      components: {
+        schemas: Record<string, SchemaNode>;
+      };
     };
     expect(spec.openapi).toBe("3.1.0");
     const excludedAssets = new Set([
@@ -124,6 +139,23 @@ describe("Nudge Worker routes", () => {
         .map(([, operation]) => operation.operationId),
     );
     expect(new Set(operationIds).size).toBe(operationIds.length);
+    const toolSchema = spec.paths["/nudge/tools/{name}"]?.post;
+    expect(toolSchema).toBeDefined();
+    const toolArguments = spec.components.schemas.McpRequest?.properties?.params?.properties?.arguments;
+    expect(toolArguments?.oneOf).toBeUndefined();
+    expect(toolArguments?.anyOf?.length).toBe(6);
+    expect(spec.components.schemas.McpRequest?.properties?.method?.enum).toContain("server/discover");
+    expect(spec.components.schemas.McpRequest?.properties?.method?.enum).toContain("ping");
+    expect(spec.components.schemas.McpRequest?.properties?.params?.properties?._meta?.type).toBe("object");
+    for (const reference of toolArguments?.anyOf ?? []) {
+      const schemaName = reference.$ref?.split("/").pop();
+      const argumentSchema = schemaName ? spec.components.schemas[schemaName] : undefined;
+      expect(argumentSchema?.required).toContain("roomId");
+      expect(argumentSchema?.properties?.roomId?.pattern).toBe("^[A-Za-z0-9_-]{22}$");
+    }
+    const httpToolRequest = toolSchema?.requestBody?.content?.["application/json"]?.schema;
+    expect(httpToolRequest?.oneOf).toBeUndefined();
+    expect(httpToolRequest?.anyOf).toHaveLength(6);
   });
 
   it("lists stateless MCP tools with strict schemas and negotiates protocol versions", async () => {

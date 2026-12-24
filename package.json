@@ -1,0 +1,30 @@
+{
+  "name": "nudge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "gen": "tsx scripts/build-client.ts",
+    "check": "tsx scripts/build-client.ts --check && tsc --noEmit -p . && tsc --noEmit -p tsconfig.client.json && tsc --noEmit -p tsconfig.sw.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "vitest run",
+    "types": "wrangler types"
+  },
+  "dependencies": {
+    "@x402/core": "~2.33.0",
+    "@x402/evm": "~2.33.0",
+    "@x402/hono": "~2.33.0",
+    "@x402/svm": "~2.33.0",
+    "hono": "^4.13.23"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.10.3",
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.0",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.171.0"
+  },
+  "packageManager": "pnpm@12.21.0"
+}

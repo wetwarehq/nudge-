@@ -1,2 +1,100 @@
-# nudge-
-An agentic reminder.
+# Nudge
+
+Nudge is a mobile-first agentic reminder room for Linear. An agent creates a room with x402, links a Linear workspace, then shares a private phone invite. Up to four phones can join. Nudges arrive when a ready todo is due, overdue, or near its optional location.
+
+Public service base: `https://getwetware.xyz/nudge`
+
+## How it works
+
+- New rooms cost `$0.25 USDC` for 30 days by default. Exact x402 is accepted on the configured EVM and Solana networks.
+- Linear issues are synced at creation and then at most every ten minutes. Open dependencies gate readiness. Dependency cycles and unknown edges are reported as warnings.
+- Add `📍 37.7749, -122.4194 200m` to an issue description to enable nearby reminders. Radius defaults to 200 metres. Location accuracy above 500 metres is ignored.
+- The phone PWA sends at most one location heartbeat per minute while visible. The latest environment replaces the previous one; Nudge does not keep a location history. Time reminders continue if location is denied.
+- The current todo snapshot, nudge log (last 200), phone presence and push subscriptions live in a per-room SQLite Durable Object. Room expiry wipes its state.
+- Linear API keys are encrypted with AES-GCM using a key derived from `SESSION_SECRET`. Only a distance in metres—not coordinates—is sent to OpenRouter. If the model is unavailable, a deterministic local reminder is used.
+- WebSocket messages provide realtime updates, WebRTC relays between joined phones, and Web Push is used when no phone socket is open. iPhone push requires adding the PWA to the Home Screen.
+
+## Agent API
+
+Read [`/nudge/llms.txt`](https://getwetware.xyz/nudge/llms.txt) for the machine-readable contract. `GET /nudge/.well-known/x402` lists paid routes.
+
+Create a room with JSON:
+
+```json
+{
+  "name": "Field work",
+  "timezone": "America/Los_Angeles",
+  "linear": {
+    "apiKey": "lin_api_...",
+    "teamKey": "ENG",
+    "projectId": "optional",
+    "label": "optional"
+  }
+}
+```
+
+Attach an x402 payment to `POST /nudge/rooms`. The request body is fully validated before payment middleware runs; invalid input returns `400` without settling payment. A successful response contains a secret `agentKey`, `roomId`, `joinUrl` with its join token in the URL fragment, and `expiresAt`. Keep the agent key private and share the phone invite only with intended devices.
+
+Authenticated requests use `Authorization: Bearer <agentKey>`:
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/nudge/rooms/:id` | Room expiry, phone status, ready todos and warnings |
+| `POST` | `/nudge/rooms/:id/sync` | Sync Linear now |
+| `POST` | `/nudge/rooms/:id/nudge` | Send `{ "text": "..." }` (optional `todoId`) to phones |
+| `GET` | `/nudge/rooms/:id/log?limit=50` | Recent nudges, newest first |
+| `PATCH` | `/nudge/rooms/:id` | Update timezone and/or Linear key and filters |
+| `DELETE` | `/nudge/rooms/:id` | Wipe room state and close sockets |
+
+`POST /nudge/rooms/:id/renew` costs the same as room creation and does not require the agent key; anyone may pay to renew. Expired rooms return `410 Gone` on all routes except renewal.
+
+Phone endpoints authenticate with the join token as `?k=`: `GET /nudge/r/:id/ice`, `GET /nudge/r/:id/ws`, and `POST`/`DELETE` `/nudge/r/:id/push`. The invite token stays in the initial fragment; the PWA stores it locally and removes it from the address bar.
+
+## Local development
+
+Requirements: Node.js 22 or later and pnpm 12.
+
+```sh
+pnpm install
+pnpm types
+pnpm gen
+cp .dev.vars.example .dev.vars
+# Set local secret values in .dev.vars; never commit it.
+pnpm dev
+```
+
+`pnpm check` verifies generated client bundles, Worker and browser typechecks. `pnpm test` runs Vitest in the Cloudflare Workers runtime. `.dev.vars.example` lists local secrets.
+
+## Deploy
+
+Set required Worker secrets:
+
+```sh
+pnpm exec wrangler secret put SESSION_SECRET
+pnpm exec wrangler secret put OPENROUTER_API_KEY
+pnpm exec wrangler secret put VAPID_PRIVATE_KEY
+```
+
+Optional Cloudflare TURN credentials:
+
+```sh
+pnpm exec wrangler secret put TURN_KEY_ID
+pnpm exec wrangler secret put TURN_KEY_API_TOKEN
+```
+
+The public VAPID key, facilitator, EVM/SVM networks and payment addresses, room price/duration, model and VAPID subject are vars in `wrangler.jsonc`. Before deployment, run:
+
+```sh
+pnpm install
+pnpm types
+pnpm gen
+pnpm check
+pnpm test
+pnpm exec wrangler deploy --dry-run --outdir /tmp/nudge-dry
+```
+
+Deploy only when explicitly intended:
+
+```sh
+pnpm deploy
+```

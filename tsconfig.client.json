@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["es2023", "dom"]
+  },
+  "include": ["client/app.ts", "client/heartbeat.ts", "client/rtc.ts"]
+}

@@ -1,0 +1,5 @@
+SESSION_SECRET=replace-with-a-long-random-secret
+OPENROUTER_API_KEY=replace-with-your-OpenRouter-API-key
+VAPID_PRIVATE_KEY=replace-with-the-generated-P-256-private-key
+TURN_KEY_ID=optional-Cloudflare-Realtime-TURN-key-id
+TURN_KEY_API_TOKEN=optional-Cloudflare-Realtime-API-token

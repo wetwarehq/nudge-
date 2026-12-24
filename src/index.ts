@@ -1,0 +1,507 @@
+import { Hono, type Context, type MiddlewareHandler } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { APP_JS, SW_JS } from "./client-bundle";
+import { encryptLinearKey } from "./crypto";
+import { buildRoomRegistration } from "./create-room";
+import { x402PaymentMiddleware } from "./pay";
+export { NudgeRoom } from "./room";
+type AppVariables = {
+  createInput: CreateInput;
+};
+
+type AppContext = Context<{ Bindings: Env; Variables: AppVariables }>;
+type AppMiddleware = MiddlewareHandler<{ Bindings: Env; Variables: AppVariables }>;
+
+type CreateInput = {
+  name: string;
+  timezone: string;
+  linear: {
+    apiKey: string;
+    teamKey?: string;
+    projectId?: string;
+    label?: string;
+  };
+};
+
+const BASE = "/nudge";
+const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
+const publicHtmlHeaders = {
+  "Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Permissions-Policy": "geolocation=(self), notifications=(self)",
+};
+const privateJsonHeaders = {
+  "Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+};
+
+app.use("*", async (c, next) => {
+  await next();
+  if (c.req.header("Upgrade")?.toLowerCase() === "websocket") return;
+  c.header("Referrer-Policy", "no-referrer");
+  c.header("X-Content-Type-Options", "nosniff");
+  c.header("X-Frame-Options", "DENY");
+  c.header("Permissions-Policy", "geolocation=(self), notifications=(self)");
+});
+
+app.get(`${BASE}`, (c) =>
+  c.html(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#fff"><title>Nudge</title><style>${landingCss}</style></head><body><main><div class="mark" aria-hidden="true">n</div><h1>Nudge</h1><p class="intro">A quiet reminder room for your Linear work.</p><p>Connect a Linear workspace, then invite up to four phones. Your phones can nudge you when a task is due or when you are near its place.</p><a class="button" href="${BASE}/llms.txt">Read the agent guide</a><footer>Agentic reminders · <a href="${BASE}/llms.txt">llms.txt</a></footer></main></body></html>`,
+    200,
+    publicHtmlHeaders,
+  ),
+);
+
+app.get(`${BASE}/`, (c) => c.redirect(BASE, 308));
+
+app.get(`${BASE}/llms.txt`, (c) =>
+  c.text(LLMS, 200, {
+    "Content-Type": "text/markdown; charset=utf-8",
+    "Cache-Control": "public, max-age=300",
+    "X-Content-Type-Options": "nosniff",
+  }),
+);
+
+app.get(`${BASE}/.well-known/x402`, (c) => {
+  const origin = new URL(c.req.url).origin;
+  const networks = [
+    { network: c.env.EVM_NETWORK, asset: "USDC", payTo: c.env.PAY_TO_EVM },
+    { network: c.env.SVM_NETWORK, asset: "USDC", payTo: c.env.PAY_TO_SVM },
+  ];
+  return c.json(
+    {
+      x402Version: 2,
+      provider: { name: "Wetware", url: `${origin}${BASE}` },
+      resources: [
+        {
+          url: `${origin}${BASE}/rooms`,
+          method: "POST",
+          type: "http",
+          description: "Create a 30-day reminder room",
+          price: `$${c.env.ROOM_PRICE_USD}`,
+          scheme: "exact",
+          facilitator: c.env.FACILITATOR_URL,
+          networks,
+        },
+        {
+          url: `${origin}${BASE}/rooms/{id}/renew`,
+          method: "POST",
+          type: "http",
+          price: `$${c.env.ROOM_PRICE_USD}`,
+          description: "Renew a reminder room for 30 days",
+          scheme: "exact",
+          facilitator: c.env.FACILITATOR_URL,
+          networks,
+        },
+      ],
+    },
+    200,
+    { "Cache-Control": "public, max-age=300" },
+  );
+});
+
+app.post(
+  `${BASE}/rooms`,
+  rateLimit("room-create"),
+  validateCreateBody,
+  validateCreateConfig,
+  (c, next) =>
+    x402PaymentMiddleware(c.env, `POST ${c.req.path}`, {
+      price: c.env.ROOM_PRICE_USD,
+      description: "Create a 30-day Nudge room linked to Linear",
+      unpaidMessage: `Pay $${c.env.ROOM_PRICE_USD} USDC with x402 to create a 30-day reminder room.`,
+    })(c, next),
+  async (c) => createRoom(c),
+);
+
+app.post(`${BASE}/rooms/:id/renew`, rateLimit("room-renew"), async (c, next) => {
+  const id = c.req.param("id");
+  if (!validRoomId(id)) return c.json({ error: "not_found" }, 404, privateJsonHeaders);
+  const response = await roomFetch(c.env, id, "/status");
+  const data = await response.json() as { room?: { expiresAt: number } | null };
+  if (!data.room) return c.json({ error: "not_found" }, 404, privateJsonHeaders);
+  await next();
+}, (c, next) =>
+  x402PaymentMiddleware(c.env, `POST ${c.req.path}`, {
+    price: c.env.ROOM_PRICE_USD,
+    description: "Renew a Nudge room for 30 days",
+    unpaidMessage: `Pay $${c.env.ROOM_PRICE_USD} USDC with x402 to renew this room for 30 days.`,
+  })(c, next), async (c) => {
+  const id = c.req.param("id");
+  const response = await roomFetch(c.env, id, "/renew", "POST", { days: Number(c.env.ROOM_DAYS) || 30 });
+  return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
+});
+
+app.get(`${BASE}/rooms/:id`, rateLimit("agent-status"), async (c) => {
+  const auth = await authorize(c.env, c.req.param("id"), "agent", bearer(c.req.header("Authorization")));
+  if (auth.response) return auth.response;
+  const response = await roomFetch(c.env, c.req.param("id"), "/status");
+  const data = await response.json() as Record<string, unknown>;
+  return c.json(data, 200, privateJsonHeaders);
+});
+
+app.post(`${BASE}/rooms/:id/sync`, rateLimit("agent-sync"), async (c) => {
+  const auth = await authorize(c.env, c.req.param("id"), "agent", bearer(c.req.header("Authorization")));
+  if (auth.response) return auth.response;
+  const response = await roomFetch(c.env, c.req.param("id"), "/sync", "POST", {});
+  return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
+});
+
+app.post(`${BASE}/rooms/:id/nudge`, rateLimit("agent-nudge"), async (c) => {
+  const auth = await authorize(c.env, c.req.param("id"), "agent", bearer(c.req.header("Authorization")));
+  if (auth.response) return auth.response;
+  const parsed = await readJson(c, 4_096);
+  if (!parsed.ok || !isRecord(parsed.value)) return c.json({ error: "invalid_body" }, 400, privateJsonHeaders);
+  const text = parsed.value.text;
+  const todoId = parsed.value.todoId;
+  if (typeof text !== "string" || text.length < 1 || text.length > 280) {
+    return c.json({ error: "invalid_text" }, 400, privateJsonHeaders);
+  }
+  if (todoId !== undefined && (typeof todoId !== "string" || todoId.length > 200)) {
+    return c.json({ error: "invalid_todo_id" }, 400, privateJsonHeaders);
+  }
+  const response = await roomFetch(c.env, c.req.param("id"), "/nudge", "POST", {
+    text,
+    ...(typeof todoId === "string" ? { todoId } : {}),
+  });
+  return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
+});
+
+app.get(`${BASE}/rooms/:id/log`, rateLimit("agent-log"), async (c) => {
+  const auth = await authorize(c.env, c.req.param("id"), "agent", bearer(c.req.header("Authorization")));
+  if (auth.response) return auth.response;
+  const rawLimit = c.req.query("limit");
+  const limit = rawLimit && /^\d{1,3}$/u.test(rawLimit) ? Number(rawLimit) : 50;
+  const response = await roomFetch(c.env, c.req.param("id"), `/log?limit=${Math.min(200, Math.max(1, limit))}`);
+  return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
+});
+
+app.patch(`${BASE}/rooms/:id`, rateLimit("agent-update"), async (c) => {
+  const auth = await authorize(c.env, c.req.param("id"), "agent", bearer(c.req.header("Authorization")));
+  if (auth.response) return auth.response;
+  const parsed = await readJson(c, 8_192);
+  if (!parsed.ok || !isRecord(parsed.value)) return c.json({ error: "invalid_body" }, 400, privateJsonHeaders);
+  const body = parsed.value;
+  const update: { timezone?: string; linear?: Record<string, unknown> } = {};
+  if (body.timezone !== undefined) {
+    if (!validTimezone(body.timezone)) return c.json({ error: "invalid_timezone" }, 400, privateJsonHeaders);
+    update.timezone = body.timezone;
+  }
+  if (body.linear !== undefined) {
+    if (!isRecord(body.linear)) return c.json({ error: "invalid_linear_filter" }, 400, privateJsonHeaders);
+    if (Object.keys(body.linear).length === 0) return c.json({ error: "empty_linear_update" }, 400, privateJsonHeaders);
+    const linear: Record<string, unknown> = {};
+    if (body.linear.apiKey !== undefined) {
+      if (typeof body.linear.apiKey !== "string" || body.linear.apiKey.length < 1 || body.linear.apiKey.length > 4096) {
+        return c.json({ error: "invalid_api_key" }, 400, privateJsonHeaders);
+      }
+      if (!c.env.SESSION_SECRET || c.env.SESSION_SECRET.length < 24) {
+        return c.json({ error: "room_update_unavailable" }, 503, privateJsonHeaders);
+      }
+      linear.encryptedApiKey = await encryptLinearKey(body.linear.apiKey, c.env.SESSION_SECRET);
+    }
+    for (const key of ["teamKey", "projectId", "label"] as const) {
+      const value = body.linear[key];
+      if (value === undefined) continue;
+      if (value !== null && (typeof value !== "string" || value.length > 200)) {
+        return c.json({ error: `invalid_${key}` }, 400, privateJsonHeaders);
+      }
+      linear[key] = value;
+    }
+    update.linear = linear;
+  }
+  if (Object.keys(update).length === 0) return c.json({ error: "empty_update" }, 400, privateJsonHeaders);
+  const response = await roomFetch(c.env, c.req.param("id"), "/room", "PATCH", update);
+  if (!response.ok) return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
+  const sync = await roomFetch(c.env, c.req.param("id"), "/sync", "POST", {});
+  return c.json({ ok: true, sync: await sync.json() }, 200, privateJsonHeaders);
+});
+
+app.delete(`${BASE}/rooms/:id`, rateLimit("agent-delete"), async (c) => {
+  const auth = await authorize(c.env, c.req.param("id"), "agent", bearer(c.req.header("Authorization")));
+  if (auth.response) return auth.response;
+  const response = await roomFetch(c.env, c.req.param("id"), "/wipe", "DELETE");
+  return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
+});
+
+app.get(`${BASE}/r/:id`, rateLimit("phone-shell"), async (c) => {
+  const id = c.req.param("id");
+  if (!validRoomId(id)) return c.notFound();
+  const response = await roomFetch(c.env, id, "/status");
+  const status = await response.json() as { room?: { expiresAt: number } | null };
+  if (!status.room) return c.notFound();
+  if (status.room.expiresAt <= Date.now()) return c.text("Room expired", 410, privateJsonHeaders);
+  const vapidPublicKey = escapeHtml(c.env.VAPID_PUBLIC_KEY ?? "");
+  return c.html(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover"><meta name="theme-color" content="#fff"><link rel="manifest" href="${BASE}/manifest.webmanifest?r=${encodeURIComponent(id)}"><title>Nudge room</title><style>${phoneCss}</style></head><body><main id="app" data-room-id="${id}" data-vapid-key="${vapidPublicKey}"><header><div class="brand"><span class="dot"></span><span>nudge</span></div><span id="connection" class="status">Not started</span></header><section class="hero"><p class="eyebrow">YOUR REMINDER ROOM</p><h1>A little closer<br>to what matters.</h1><p class="hint">Nudges stay here. Your location is only used to match nearby tasks.</p><button id="start" type="button">Start</button><p id="message" role="status" aria-live="polite">Tap Start to share your location and join.</p></section><section class="section"><div class="section-title"><h2>Ready next</h2><span id="todo-count">0</span></div><ul id="todos" class="todos"><li class="empty">Ready tasks will appear here.</li></ul></section><section class="section"><div class="section-title"><h2>Recent nudges</h2><button id="clear" class="quiet" type="button">Clear</button></div><ul id="feed" class="feed"><li class="empty">Nothing yet.</li></ul></section><p class="install-hint" id="install-hint">For reliable notifications on iPhone, add Nudge to your Home Screen.</p><footer>Location is not saved as a history.</footer></main><script src="${BASE}/app.js" defer></script></body></html>`,
+    200,
+    {
+      ...publicHtmlHeaders,
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    },
+  );
+});
+
+app.get(`${BASE}/manifest.webmanifest`, (c) => {
+  const id = c.req.query("r");
+  const start = validRoomId(id) ? `${BASE}/r/${id}` : BASE;
+  return c.json(
+    {
+      id: start,
+      name: "Nudge reminder room",
+      short_name: "Nudge",
+      description: "A quiet reminder room for your Linear work.",
+      start_url: start,
+      scope: `${BASE}/`,
+      display: "standalone",
+      background_color: "#ffffff",
+      theme_color: "#ffffff",
+      icons: [{ src: `${BASE}/icon.svg`, sizes: "any", type: "image/svg+xml", purpose: "any maskable" }],
+    },
+    200,
+    { "Content-Type": "application/manifest+json; charset=utf-8", "Cache-Control": "public, max-age=3600" },
+  );
+});
+
+app.get(`${BASE}/icon.svg`, (c) =>
+  c.body(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" rx="48" fill="#141414"/><circle cx="96" cy="96" r="28" fill="#c5f16d"/></svg>`,
+    200,
+    { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400" },
+  ),
+);
+
+app.get(`${BASE}/sw.js`, (c) =>
+  c.body(SW_JS, 200, {
+    "Content-Type": "application/javascript; charset=utf-8",
+    "Cache-Control": "public, max-age=300",
+    "Service-Worker-Allowed": `${BASE}/`,
+  }),
+);
+
+app.get(`${BASE}/app.js`, (c) =>
+  c.body(APP_JS, 200, {
+    "Content-Type": "application/javascript; charset=utf-8",
+    "Cache-Control": "public, max-age=300",
+  }),
+);
+
+app.get(`${BASE}/r/:id/ice`, rateLimit("phone-ice"), async (c) => {
+  const auth = await authorize(c.env, c.req.param("id"), "phone", c.req.query("k") ?? null);
+  if (auth.response) return auth.response;
+  const servers: RTCIceServer[] = [{ urls: "stun:stun.cloudflare.com:3478" }];
+  if (c.env.TURN_KEY_ID && c.env.TURN_KEY_API_TOKEN) {
+    try {
+      const response = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(c.env.TURN_KEY_ID)}/credentials/generate-ice-servers`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${c.env.TURN_KEY_API_TOKEN}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ ttl: 86400 }),
+          signal: AbortSignal.timeout(5_000),
+        },
+      );
+      if (response.ok) {
+        const body = await response.json() as { iceServers?: RTCIceServer[] };
+        servers.push(...(body.iceServers ?? []));
+      }
+    } catch {
+      // STUN remains available when TURN credentials cannot be fetched.
+    }
+  }
+  return c.json({ iceServers: servers }, 200, privateJsonHeaders);
+});
+
+app.get(`${BASE}/r/:id/ws`, rateLimit("phone-ws"), async (c) => {
+  const auth = await authorize(c.env, c.req.param("id"), "phone", c.req.query("k") ?? null);
+  if (auth.response) return auth.response;
+  if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") {
+    return c.json({ error: "websocket_required" }, 426, privateJsonHeaders);
+  }
+  return roomStub(c.env, c.req.param("id")).fetch(c.req.raw);
+});
+
+app.post(`${BASE}/r/:id/push`, rateLimit("phone-push"), async (c) => {
+  const auth = await authorize(c.env, c.req.param("id"), "phone", c.req.query("k") ?? null);
+  if (auth.response) return auth.response;
+  const parsed = await readJson(c, 8_192);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400, privateJsonHeaders);
+  const response = await roomFetch(c.env, c.req.param("id"), "/push", "POST", parsed.value);
+  return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
+});
+
+app.delete(`${BASE}/r/:id/push`, rateLimit("phone-push-delete"), async (c) => {
+  const auth = await authorize(c.env, c.req.param("id"), "phone", c.req.query("k") ?? null);
+  if (auth.response) return auth.response;
+  const parsed = await readJson(c, 2_048);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400, privateJsonHeaders);
+  const response = await roomFetch(c.env, c.req.param("id"), "/push", "DELETE", parsed.value);
+  return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
+});
+
+app.notFound((c) => c.json({ error: "not_found" }, 404));
+app.onError((error, c) => {
+  console.error("nudge_request_failed", { path: c.req.path, name: error.name });
+  return c.json({ error: "internal_error" }, 500, privateJsonHeaders);
+});
+
+async function createRoom(c: AppContext): Promise<Response> {
+  const body = c.get("createInput");
+  if (!c.env.SESSION_SECRET || c.env.SESSION_SECRET.length < 24) {
+    return c.json({ error: "room_creation_unavailable" }, 503, privateJsonHeaders);
+  }
+  const registration = await buildRoomRegistration(c.env, body);
+  const { room, agentKey, joinToken } = registration;
+  const response = await roomFetch(c.env, room.id, "/init", "POST", room);
+  if (!response.ok) return c.json({ error: "room_create_failed" }, 503, privateJsonHeaders);
+  c.executionCtx.waitUntil(
+    roomFetch(c.env, room.id, "/sync", "POST", {}).then(() => undefined).catch(() => undefined),
+  );
+  return c.json(
+    {
+      roomId: room.id,
+      agentKey,
+      joinUrl: `https://getwetware.xyz/nudge/r/${room.id}#k=${joinToken}`,
+      expiresAt: room.expiresAt,
+    },
+    201,
+    privateJsonHeaders,
+  );
+}
+
+async function validateCreateBody(c: AppContext, next: Parameters<AppMiddleware>[1]): ReturnType<AppMiddleware> {
+  const parsed = await readJson(c, 12_288);
+  if (!parsed.ok || !isRecord(parsed.value)) return c.json({ error: "invalid_body" }, 400, privateJsonHeaders);
+  const body = parsed.value;
+  if (body.name !== undefined && (typeof body.name !== "string" || body.name.length > 80)) {
+    return c.json({ error: "invalid_name" }, 400, privateJsonHeaders);
+  }
+  if (!validTimezone(body.timezone)) return c.json({ error: "invalid_timezone" }, 400, privateJsonHeaders);
+  if (!isRecord(body.linear)) return c.json({ error: "invalid_linear" }, 400, privateJsonHeaders);
+  const linear = body.linear;
+  if (typeof linear.apiKey !== "string" || linear.apiKey.length < 1 || linear.apiKey.length > 4096) {
+    return c.json({ error: "invalid_api_key" }, 400, privateJsonHeaders);
+  }
+  const optional: { teamKey?: string; projectId?: string; label?: string } = {};
+  for (const key of ["teamKey", "projectId", "label"] as const) {
+    const value = linear[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || value.length > 200) return c.json({ error: `invalid_${key}` }, 400, privateJsonHeaders);
+    optional[key] = value;
+  }
+  c.set("createInput", {
+    name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : "My reminders",
+    timezone: body.timezone,
+    linear: { apiKey: linear.apiKey, ...optional },
+  });
+  await next();
+}
+
+async function validateCreateConfig(c: AppContext, next: Parameters<AppMiddleware>[1]): ReturnType<AppMiddleware> {
+  if (
+    !c.env.SESSION_SECRET ||
+    c.env.SESSION_SECRET.length < 24 ||
+    !c.env.VAPID_PRIVATE_KEY ||
+    !c.env.VAPID_PUBLIC_KEY ||
+    !c.env.VAPID_SUBJECT
+  ) {
+    return c.json({ error: "room_creation_unavailable" }, 503, privateJsonHeaders);
+  }
+  await next();
+}
+
+async function readJson(c: AppContext, maxBytes: number): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
+  const contentLength = Number(c.req.header("Content-Length") ?? 0);
+  if (contentLength > maxBytes) return { ok: false, error: "body_too_large" };
+  try {
+    const text = await c.req.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) return { ok: false, error: "body_too_large" };
+    return { ok: true, value: JSON.parse(text) as unknown };
+  } catch {
+    return { ok: false, error: "invalid_json" };
+  }
+}
+
+function rateLimit(bucket: string): AppMiddleware {
+  return async (c, next) => {
+    const ip = c.req.header("CF-Connecting-IP") ?? "unknown";
+    const result = await c.env.LIMITER.limit({ key: `${bucket}:${ip}` });
+    if (!result.success) return c.json({ error: "rate_limited" }, 429, privateJsonHeaders);
+    await next();
+  };
+}
+
+async function authorize(
+  env: Env,
+  id: string,
+  type: "agent" | "phone",
+  token: string | null,
+): Promise<{ response?: Response }> {
+  if (!validRoomId(id)) return { response: Response.json({ error: "not_found" }, { status: 404, headers: privateJsonHeaders }) };
+  if (!token || token.length > 128) {
+    return { response: Response.json({ error: "unauthorized" }, { status: 401, headers: privateJsonHeaders }) };
+  }
+  const response = await roomFetch(env, id, "/authorize", "POST", { type, token });
+  if (response.status === 404) return { response: Response.json({ error: "not_found" }, { status: 404, headers: privateJsonHeaders }) };
+  const result = await response.json() as { ok?: boolean; expired?: boolean };
+  if (!result.ok) return { response: Response.json({ error: "unauthorized" }, { status: 401, headers: privateJsonHeaders }) };
+  if (result.expired) return { response: Response.json({ error: "expired" }, { status: 410, headers: privateJsonHeaders }) };
+  return {};
+}
+
+function bearer(header: string | undefined): string | null {
+  const match = header?.match(/^Bearer\s+(\S+)$/iu);
+  return match?.[1] ?? null;
+}
+
+function roomStub(env: Env, id: string): DurableObjectStub {
+  return env.ROOM.get(env.ROOM.idFromName(id));
+}
+
+function roomFetch(
+  env: Env,
+  id: string,
+  path: string,
+  method = "GET",
+  body?: unknown,
+): Promise<Response> {
+  return roomStub(env, id).fetch(
+    new Request(`https://nudge-room${path}`, {
+      method,
+      ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+    }),
+  );
+}
+
+function validRoomId(value: string | undefined): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{22}$/u.test(value);
+}
+
+function validTimezone(value: unknown): value is string {
+  if (typeof value !== "string" || value.length < 1 || value.length > 80) return false;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function escapeHtml(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
+const landingCss = `*{box-sizing:border-box}body{margin:0;background:#fff;color:#151515;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;min-height:100svh;display:grid;place-items:center;padding:24px}main{width:min(100%,420px)}.mark{width:42px;height:42px;border-radius:14px;background:#151515;color:#c5f16d;display:grid;place-items:center;font-weight:800;font-size:24px}h1{font-size:48px;letter-spacing:-.06em;margin:30px 0 8px}.intro{font-size:20px;font-weight:600;line-height:1.3;margin:0 0 14px}p{font-size:16px;line-height:1.65;color:#555}.button{margin-top:18px;display:inline-flex;min-height:52px;align-items:center;padding:0 20px;border-radius:14px;background:#151515;color:#fff;text-decoration:none;font-weight:650}footer{margin-top:64px;font-size:13px;color:#777}footer a{color:inherit}`;
+
+const phoneCss = `:root{color-scheme:light;--ink:#151515;--muted:#747474;--line:#ededed;--lime:#c5f16d}*{box-sizing:border-box}body{margin:0;background:#fff;color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}main{max-width:560px;min-height:100svh;margin:auto;padding:calc(18px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom));display:flex;flex-direction:column}header{display:flex;align-items:center;justify-content:space-between}.brand{font-size:17px;font-weight:750;letter-spacing:-.04em;display:flex;gap:9px;align-items:center}.dot{width:11px;height:11px;border-radius:50%;background:var(--lime)}.status{font-size:12px;color:var(--muted);padding:8px 11px;background:#f5f5f5;border-radius:99px}.status.connected{background:#f1f8e6;color:#38501d}.hero{padding:49px 0 26px}.eyebrow{font-size:11px;letter-spacing:.13em;font-weight:700;color:#777;margin:0 0 14px}.hero h1{font-size:clamp(39px,12vw,58px);line-height:.98;letter-spacing:-.065em;margin:0}.hint{max-width:350px;font-size:15px;line-height:1.5;color:#666;margin:17px 0 22px}#start{appearance:none;border:0;width:100%;height:58px;border-radius:16px;background:var(--ink);color:#fff;font-size:17px;font-weight:650;touch-action:manipulation}#start:disabled{opacity:.5}#message{min-height:20px;color:#777;font-size:13px;margin:11px 2px}.section{border-top:1px solid var(--line);padding:20px 0 17px}.section-title{display:flex;justify-content:space-between;align-items:center}.section-title h2{font-size:16px;letter-spacing:-.02em;margin:0}.section-title>span{color:#777;font-size:13px}.quiet{border:0;background:transparent;color:#777;font-size:13px;padding:6px}.todos,.feed{list-style:none;padding:0;margin:12px 0 0}.todos li,.feed li{padding:13px 0;border-bottom:1px solid #f1f1f1}.todos a{color:var(--ink);font-weight:600;font-size:15px;text-decoration:none}.todos small{display:block;color:#888;margin-top:5px}.feed li{font-size:14px;line-height:1.4}.feed time{display:block;color:#999;font-size:11px;margin-top:5px}.empty{color:#999;font-size:13px}.install-hint{margin:10px 0;color:#777;font-size:12px;line-height:1.5}footer{margin-top:auto;padding-top:10px;color:#aaa;font-size:11px;text-align:center}`;
+
+const LLMS = `# Nudge\n\nNudge is an agentic reminder room for Linear todos. An agent buys a room with x402, links a Linear workspace, and shares a phone invite. Up to four phones can join.\n\n## Buy a room\n\nSend \`POST /nudge/rooms\` with JSON \`{ \"name\": \"...\", \"timezone\": \"America/Los_Angeles\", \"linear\": { \"apiKey\": \"...\", \"teamKey\": \"...\", \"projectId\": \"...\", \"label\": \"...\" } }\`. The room costs the configured \`ROOM_PRICE_USD\` (currently $0.25 USDC) for \`ROOM_DAYS\` days (currently 30). Exact x402 is accepted on configured EVM and Solana networks. Validate the body before attaching payment. The response contains a secret \`agentKey\`, \`roomId\`, expiry and a \`joinUrl\`; store the agent key securely and share the join URL only with the intended phones.\n\n## Link Linear and reminders\n\nThe supplied Linear API key is encrypted with AES-GCM using a key derived from \`SESSION_SECRET\`. Nudge periodically syncs open issues, dependencies, due dates and optional location markers. Add a line like \`📍 37.7749, -122.4194 200m\` to an issue description to enable proximity reminders. A task is ready after its open dependencies are complete. Cycles and unknown dependencies are reported as warnings. An invalid Linear key produces \`linear_unauthorized\` and keeps the last successful todo snapshot.\n\nNudge uses the configured language model to write a short friendly reminder. Only the task title, reason, due date and distance in metres are sent; exact coordinates are not sent to the model. If the model is unavailable, local fallback wording is used.\n\n## Join phones\n\nOpen the room invite on a phone and tap **Start**. Grant location and notification permissions. Up to four phone IDs may join a room. Location heartbeats are sent at most once per minute while the page is visible; current location replaces the previous one and no location history is kept. Time-based reminders work if location permission is denied. For iPhone notifications, install the PWA using **Add to Home Screen**.\n\nPhones use WebSocket for realtime updates and peer-to-peer WebRTC for optional phone-to-phone relaying. Push notifications are sent only when no phone socket is connected. Room invites carry a join token in the URL fragment; the phone app stores it in local storage and removes the fragment before network requests.\n\n## API\n\n- \`GET /nudge/rooms/:id\`: status, phone presence, ready todos, expiry and warnings.\n- \`POST /nudge/rooms/:id/sync\`: sync Linear.\n- \`POST /nudge/rooms/:id/nudge\`: send \`{ \"text\": \"...\", \"todoId\": \"optional\" }\` to phones.\n- \`GET /nudge/rooms/:id/log?limit=50\`: recent nudge log, newest first.\n- \`PATCH /nudge/rooms/:id\`: update timezone and/or Linear key or filters.\n- \`DELETE /nudge/rooms/:id\`: delete room state and connections.\n- \`POST /nudge/rooms/:id/renew\`: anyone may pay to extend a room by 30 days.\n- Phone API: \`GET /nudge/r/:id/ice?k=...\`, \`WS /nudge/r/:id/ws?k=...\`, and \`POST|DELETE /nudge/r/:id/push?k=...\`.\n- \`GET /nudge/.well-known/x402\`: machine-readable paid route manifest.\n\nAgent routes require \`Authorization: Bearer <agentKey>\`. Phone routes require the room join token \`k\`. Agent and phone routes are rate limited. Expired rooms return HTTP 410 except renewal.\n\n## Privacy and safety\n\nNudge stores a room name, timezone, encrypted Linear API key, hashed agent and join tokens, current todo snapshot, nudge log, phone presence and the latest heartbeat per phone. It does not keep a location timeline. Location is used only for a nearby match and is not sent to OpenRouter. Deleting a room wipes its state. Rooms expire after their paid period. Use synthetic or personal data only when authorized; do not share room links or agent keys publicly.\n\n## Configuration\n\nSet \`SESSION_SECRET\`, \`OPENROUTER_API_KEY\`, and \`VAPID_PRIVATE_KEY\` as Worker secrets. Optional \`TURN_KEY_ID\` and \`TURN_KEY_API_TOKEN\` enable Cloudflare TURN. The public VAPID key, payment addresses, model, room price/duration and VAPID subject are Wrangler vars.`;
+
+export default app;

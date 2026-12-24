@@ -1,0 +1,40 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "nudge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": { "enabled": true }
+  },
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "getwetware.xyz/nudge", "zone_name": "getwetware.xyz" },
+    { "pattern": "getwetware.xyz/nudge/*", "zone_name": "getwetware.xyz" }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "ROOM", "class_name": "NudgeRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["NudgeRoom"] }],
+  "ratelimits": [
+    {
+      "name": "LIMITER",
+      "namespace_id": "1790",
+      "simple": { "limit": 30, "period": 60 }
+    }
+  ],
+  "vars": {
+    "PAY_TO_EVM": "0x88A177F34a005B25Cd52D76b1Cc1440E66069F9c",
+    "PAY_TO_SVM": "CMh6Hc5koFPgoqh9zPqw9svfYKqyU1enyATdNXG4gbj5",
+    "EVM_NETWORK": "eip155:8453",
+    "SVM_NETWORK": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+    "FACILITATOR_URL": "https://facilitator.payai.network",
+    "NUDGE_MODEL": "openai/gpt-5.4-mini",
+    "ROOM_PRICE_USD": "0.25",
+    "ROOM_DAYS": "30",
+    "VAPID_SUBJECT": "mailto:hellowetware@gmail.com",
+    "VAPID_PUBLIC_KEY": "BB7Hug_y0N68vip3TCxSEyviymZJ5riqtJeT9dbzJLl-WfJpo0P-xxFrbDIk_iv8BlPGcADBZ7b-n2l55SsLUXs"
+  }
+}

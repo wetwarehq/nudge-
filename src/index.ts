@@ -906,7 +906,7 @@ Keep the returned \`agentKey\` private. Send \`Authorization: Bearer <agentKey>\
 - \`PATCH /nudge/rooms/{id}\`: update timezone or Linear settings.
 - \`DELETE /nudge/rooms/{id}\`: wipe the room.
 
-\`POST /nudge/mcp\` is stateless JSON-RPC MCP (2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26). \`GET /nudge/tools\` and \`POST /nudge/tools/{name}\` are the HTTP bridge. Tools: \`get_room\`, \`sync_room\`, \`send_nudge\`, \`get_log\`, \`update_room\`, \`delete_room\`; calls use the same bearer key.
+\`POST /nudge/mcp\` is stateless JSON-RPC MCP (2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26); it supports \`server/discover\`, \`initialize\`, \`ping\`, \`tools/list\`, and \`tools/call\`. \`GET /nudge/tools\` and \`POST /nudge/tools/{name}\` are the HTTP bridge. Tools: \`get_room\`, \`sync_room\`, \`send_nudge\`, \`get_log\`, \`update_room\`, \`delete_room\`; calls use the same bearer key.
 
 ## Phones and privacy
 

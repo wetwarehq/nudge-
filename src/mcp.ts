@@ -225,10 +225,15 @@ export async function handleMcpRequest(request: Request, invoke: ToolInvocation)
     return jsonResponse(rpcError(null, -32600, "Request id must be a string or number."), 200, requestedVersion ?? fallbackVersion, method);
   }
   const rpcId: JsonRpcId = hasId ? id as JsonRpcId : null;
-  const params = body.params === undefined ? {} : body.params;
-  if (!isRecord(params)) {
+  const rawParams = body.params === undefined ? {} : body.params;
+  if (!isRecord(rawParams)) {
     return jsonResponse(rpcError(rpcId, -32602, "params must be a JSON object."), 200, requestedVersion ?? fallbackVersion, method);
   }
+  if (rawParams._meta !== undefined && !isRecord(rawParams._meta)) {
+    return jsonResponse(rpcError(rpcId, -32602, "params._meta must be an object."), 200, requestedVersion ?? fallbackVersion, method);
+  }
+  const params = { ...rawParams };
+  delete params._meta;
   if (requestedMethodHeader && requestedMethodHeader !== method) {
     return jsonResponse(rpcError(rpcId, -32602, "Mcp-Method must match the JSON-RPC method."), 200, requestedVersion ?? fallbackVersion, method);
   }
@@ -270,6 +275,29 @@ export async function handleMcpRequest(request: Request, invoke: ToolInvocation)
         instructions: MCP_INSTRUCTIONS,
       },
     }, 200, protocolVersion, method);
+  }
+  if (method === "server/discover") {
+    if (Object.keys(params).length > 0) {
+      return jsonResponse(rpcError(rpcId, -32602, "server/discover does not accept parameters."), 200, protocolVersion, method);
+    }
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id: rpcId,
+      result: {
+        resultType: "complete",
+        supportedVersions: MCP_PROTOCOL_VERSIONS,
+        capabilities: { tools: {} },
+        _meta: {
+          "io.modelcontextprotocol/serverInfo": { name: "nudge", version: "1.0.0" },
+        },
+        instructions: MCP_INSTRUCTIONS,
+        ttlMs: 3_600_000,
+        cacheScope: "public",
+      },
+    }, 200, protocolVersion, method);
+  }
+  if (method === "ping") {
+    return jsonResponse({ jsonrpc: "2.0", id: rpcId, result: {} }, 200, protocolVersion, method);
   }
   if (method === "tools/list") {
     if (Object.keys(params).length > 0) {

@@ -529,11 +529,12 @@ export const openApiDocument = {
         properties: {
           jsonrpc: { type: "string", const: "2.0" },
           id: { oneOf: [{ type: "string" }, { type: "number" }] },
-          method: { type: "string", enum: ["initialize", "tools/list", "tools/call", "notifications/initialized"] },
+          method: { type: "string", enum: ["initialize", "server/discover", "ping", "tools/list", "tools/call", "notifications/initialized"] },
           params: {
             type: "object",
             additionalProperties: false,
             properties: {
+              _meta: { type: "object", additionalProperties: true },
               protocolVersion: { type: "string", enum: ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"] },
               capabilities: { type: "object", additionalProperties: false, properties: {} },
               clientInfo: {

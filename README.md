@@ -48,7 +48,7 @@ Authenticated requests use `Authorization: Bearer <agentKey>`:
 
 `POST /nudge/rooms/:id/renew` costs the same as room creation and does not require the agent key; anyone may pay to renew. Room creation and renewal are x402 HTTP-only. Expired rooms return `410 Gone` on all routes except renewal.
 
-`POST /nudge/mcp` provides stateless JSON-RPC MCP tools (`get_room`, `sync_room`, `send_nudge`, `get_log`, `update_room`, `delete_room`) using the same bearer key and handlers. `GET /nudge/tools` lists these tools; `POST /nudge/tools/:name` is the HTTP bridge. MCP does not expose paid room creation or renewal.
+`POST /nudge/mcp` provides stateless JSON-RPC MCP (`server/discover`, `initialize`, `ping`, `tools/list`, and `tools/call`) using the same bearer key and handlers. The tools are `get_room`, `sync_room`, `send_nudge`, `get_log`, `update_room`, and `delete_room`. `GET /nudge/tools` lists them; `POST /nudge/tools/:name` is the HTTP bridge. MCP does not expose paid room creation or renewal.
 
 Phone endpoints authenticate with the join token as `?k=`: `GET /nudge/r/:id/ice`, `GET /nudge/r/:id/ws`, and `POST`/`DELETE` `/nudge/r/:id/push`. The invite token stays in the initial fragment; the PWA stores it locally and removes it from the address bar.
 

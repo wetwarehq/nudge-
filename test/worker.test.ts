@@ -58,6 +58,14 @@ function json(body: unknown): RequestInit {
   };
 }
 
+function oversizedAgentTodoBatch() {
+  return Array.from({ length: 500 }, (_, index) => ({
+    id: `task-${index}`,
+    title: "Task",
+    url: `https://example.com/${"a".repeat(1200)}`,
+  }));
+}
+
 function linearIssueNode() {
   return {
     id: "issue-1",
@@ -127,6 +135,7 @@ describe("Nudge Worker routes", () => {
     expect(LLMS).toContain("WebRTC data channels carry presence only");
     expect(LLMS).toContain("/nudge/openapi.json");
     expect(LLMS).toContain("/nudge/mcp");
+    expect(LLMS).toContain("524288 UTF-8 bytes");
     expect(LLMS.split(/\s+/u).filter(Boolean).length).toBeLessThan(1_100);
 
     const shell = await call(`/nudge/r/${registration.room.id}`);
@@ -145,7 +154,9 @@ describe("Nudge Worker routes", () => {
     const response = await call("/nudge/openapi.json");
     expect(response.status).toBe(200);
     type SchemaNode = {
+      description?: string;
       additionalProperties?: boolean;
+      const?: number;
       $ref?: string;
       oneOf?: unknown[];
       anyOf?: Array<{ $ref?: string }>;
@@ -196,6 +207,10 @@ describe("Nudge Worker routes", () => {
     expect(spec.components.schemas.McpRequest?.properties?.params?.properties?._meta?.type).toBe("object");
     expect(spec.components.schemas.CreateRoomRequest?.required).toEqual(["timezone"]);
     expect(spec.components.schemas.CreateRoomRequest?.properties?.todos?.$ref).toBe("#/components/schemas/AgentTodos");
+    expect(spec.components.schemas.CreateRoomRequest?.properties?.todos?.description).toContain("524288");
+    expect(spec.components.schemas.ReplaceAgentTodosRequest?.properties?.todos?.description).toContain("524288");
+    expect(spec.components.schemas.McpSetTodosArguments?.properties?.todos?.description).toContain("524288");
+    expect(spec.components.schemas.ErrorResponse?.properties?.limitBytes?.const).toBe(524288);
     expect(spec.components.schemas.AgentTodo?.additionalProperties).toBe(false);
     expect(spec.components.schemas.UpdateRoomRequest?.properties?.linear?.type).toEqual(["object", "null"]);
     for (const reference of toolArguments?.anyOf ?? []) {
@@ -527,6 +542,16 @@ describe("Nudge Worker routes", () => {
     }));
     expect(invalidTodos.status).toBe(422);
     expect(await invalidTodos.json()).toEqual({ error: "invalid_todos" });
+    const oversizedTodos = await call("/nudge/rooms", json({
+      timezone: "UTC",
+      todos: oversizedAgentTodoBatch(),
+    }));
+    expect(oversizedTodos.status).toBe(422);
+    expect(await oversizedTodos.json()).toEqual({
+      error: "invalid_todos",
+      message: "todos exceed 524288 bytes when JSON-serialized; send fewer or shorter todos",
+      limitBytes: 524288,
+    });
     const oversizedBody = `${JSON.stringify({ timezone: "UTC" })}${" ".repeat(1_048_577)}`;
     const oversizedCreate = await call("/nudge/rooms", {
       method: "POST",
@@ -626,6 +651,17 @@ describe("Nudge Worker routes", () => {
       expect(invalid.status).toBe(422);
       expect(await invalid.json()).toEqual({ error: "invalid_todos" });
     }
+    const oversizedBatch = await call(path, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ todos: oversizedAgentTodoBatch() }),
+    });
+    expect(oversizedBatch.status).toBe(422);
+    expect(await oversizedBatch.json()).toEqual({
+      error: "invalid_todos",
+      message: "todos exceed 524288 bytes when JSON-serialized; send fewer or shorter todos",
+      limitBytes: 524288,
+    });
     const oversized = `${JSON.stringify({ todos: [] })}${" ".repeat(1_048_577)}`;
     const limited = await call(path, { method: "PUT", headers, body: oversized });
     expect(limited.status).toBe(413);

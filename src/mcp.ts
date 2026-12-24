@@ -1,4 +1,9 @@
-import { AGENT_TODO_SCHEMA, parseAgentTodos } from "../shared/agent-todos";
+import {
+  AGENT_TODO_SCHEMA,
+  AGENT_TODOS_TOO_LARGE_MESSAGE,
+  agentTodoBatchExceedsLimit,
+  parseAgentTodos,
+} from "../shared/agent-todos";
 
 export const MCP_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"] as const;
 export const MCP_INSTRUCTIONS =
@@ -174,8 +179,9 @@ export function validateToolArguments(name: string, value: unknown): string | nu
     (typeof value.limit !== "number" || !Number.isInteger(value.limit) || value.limit < 1 || value.limit > 25)) {
     return "limit must be an integer between 1 and 25.";
   }
-  if (name === "set_todos" && !parseAgentTodos(value.todos)) {
-    return "todos must be a valid array of at most 500 agent todos.";
+  if (name === "set_todos") {
+    if (agentTodoBatchExceedsLimit(value.todos)) return AGENT_TODOS_TOO_LARGE_MESSAGE;
+    if (!parseAgentTodos(value.todos)) return "todos must be a valid array of at most 500 agent todos.";
   }
   if (name === "update_room") {
     if (value.timezone !== undefined && !validTimezone(value.timezone)) {

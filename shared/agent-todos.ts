@@ -39,19 +39,23 @@ export const AGENT_TODO_SCHEMA = {
 } as const;
 
 const agentIdPattern = /^[A-Za-z0-9._:-]{1,64}$/u;
-const MAX_AGENT_TODOS_BYTES = 512 * 1024;
+export const AGENT_TODOS_MAX_BYTES = 512 * 1024;
+export const AGENT_TODOS_TOO_LARGE_MESSAGE =
+  "todos exceed 524288 bytes when JSON-serialized; send fewer or shorter todos";
+
+export function agentTodoBatchExceedsLimit(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length > 500) return false;
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized !== undefined && new TextEncoder().encode(serialized).byteLength > AGENT_TODOS_MAX_BYTES;
+  } catch {
+    return false;
+  }
+}
 
 export function parseAgentTodos(value: unknown): AgentTodoInput[] | null {
   if (!Array.isArray(value) || value.length > 500) return null;
-  let serialized: string | undefined;
-  try {
-    serialized = JSON.stringify(value);
-  } catch {
-    return null;
-  }
-  if (serialized === undefined || new TextEncoder().encode(serialized).byteLength > MAX_AGENT_TODOS_BYTES) {
-    return null;
-  }
+  if (agentTodoBatchExceedsLimit(value)) return null;
   const ids = new Set<string>();
   const todos: AgentTodoInput[] = [];
   for (const item of value) {

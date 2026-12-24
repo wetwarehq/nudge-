@@ -1,4 +1,4 @@
-import { AGENT_TODO_SCHEMA } from "../shared/agent-todos";
+import { AGENT_TODO_SCHEMA, AGENT_TODOS_MAX_BYTES } from "../shared/agent-todos";
 
 const jsonObject = {
   type: "object",
@@ -514,7 +514,11 @@ export const openApiDocument = {
         type: "object",
         additionalProperties: false,
         required: ["error"],
-        properties: { error: { type: "string" }, message: { type: "string" } },
+        properties: {
+          error: { type: "string" },
+          message: { type: "string" },
+          limitBytes: { type: "integer", const: AGENT_TODOS_MAX_BYTES },
+        },
       },
       CreateRoomRequest: {
         type: "object",
@@ -534,20 +538,29 @@ export const openApiDocument = {
               label: { type: "string", maxLength: 200 },
             },
           },
-          todos: { $ref: "#/components/schemas/AgentTodos" },
+          todos: {
+            $ref: "#/components/schemas/AgentTodos",
+            description: `JSON-serialized todos must not exceed ${AGENT_TODOS_MAX_BYTES} UTF-8 bytes.`,
+          },
         },
       },
       AgentTodo: AGENT_TODO_SCHEMA,
       AgentTodos: {
         type: "array",
         maxItems: 500,
+        description: `The JSON-serialized array must not exceed ${AGENT_TODOS_MAX_BYTES} UTF-8 bytes.`,
         items: { $ref: "#/components/schemas/AgentTodo" },
       },
       ReplaceAgentTodosRequest: {
         type: "object",
         additionalProperties: false,
         required: ["todos"],
-        properties: { todos: { $ref: "#/components/schemas/AgentTodos" } },
+        properties: {
+          todos: {
+            $ref: "#/components/schemas/AgentTodos",
+            description: `JSON-serialized todos must not exceed ${AGENT_TODOS_MAX_BYTES} UTF-8 bytes.`,
+          },
+        },
       },
       SendNudgeRequest: {
         type: "object",
@@ -668,7 +681,10 @@ export const openApiDocument = {
         required: ["roomId", "todos"],
         properties: {
           roomId: { type: "string", pattern: "^[A-Za-z0-9_-]{22}$" },
-          todos: { $ref: "#/components/schemas/AgentTodos" },
+          todos: {
+            $ref: "#/components/schemas/AgentTodos",
+            description: `JSON-serialized todos must not exceed ${AGENT_TODOS_MAX_BYTES} UTF-8 bytes.`,
+          },
         },
       },
       McpSendNudgeArguments: {

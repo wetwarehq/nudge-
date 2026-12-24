@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeAgentTodos, parseAgentTodos } from "../shared/agent-todos";
+import { agentTodoBatchExceedsLimit, normalizeAgentTodos, parseAgentTodos } from "../shared/agent-todos";
 
 describe("agent todos", () => {
   it("validates strict input and namespaces ids, dependencies, and fallback URLs", () => {
@@ -42,5 +42,6 @@ describe("agent todos", () => {
       url: `https://example.com/${"a".repeat(1200)}`,
     }));
     expect(parseAgentTodos(oversized)).toBeNull();
+    expect(agentTodoBatchExceedsLimit(oversized)).toBe(true);
   });
 });

@@ -1,6 +1,13 @@
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { normalizeAgentTodos, parseAgentTodos, type AgentTodoInput } from "../shared/agent-todos";
+import {
+  AGENT_TODOS_MAX_BYTES,
+  AGENT_TODOS_TOO_LARGE_MESSAGE,
+  agentTodoBatchExceedsLimit,
+  normalizeAgentTodos,
+  parseAgentTodos,
+  type AgentTodoInput,
+} from "../shared/agent-todos";
 import { APP_JS, SW_JS } from "./client-bundle";
 import { encryptLinearKey } from "./crypto";
 import { buildRoomRegistration } from "./create-room";
@@ -396,10 +403,10 @@ app.put(`${BASE}/rooms/:id/todos`, rateLimit("agent-todos"), async (c) => {
   if (!isRecord(parsed.value) || Object.keys(parsed.value).some((key) => key !== "todos")) {
     return validationError(c, "invalid_todos");
   }
-  const todos = parseAgentTodos(parsed.value.todos);
-  if (!todos) return validationError(c, "invalid_todos");
+  const parsedTodos = parseAgentTodos(parsed.value.todos);
+  if (!parsedTodos) return agentTodosValidationError(c, parsed.value.todos);
   const response = await roomFetch(c.env, id, "/todos", "PUT", {
-    todos: normalizeAgentTodos(todos, id),
+    todos: normalizeAgentTodos(parsedTodos, id),
   });
   return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
 });
@@ -769,7 +776,7 @@ async function validateCreateBody(c: AppContext, next: Parameters<AppMiddleware>
   let todos: AgentTodoInput[] | undefined;
   if (body.todos !== undefined) {
     const parsedTodos = parseAgentTodos(body.todos);
-    if (!parsedTodos) return validationError(c, "invalid_todos");
+    if (!parsedTodos) return agentTodosValidationError(c, body.todos);
     todos = parsedTodos;
   }
   c.set("createInput", {
@@ -813,6 +820,17 @@ async function validateCreateConfig(c: AppContext, next: Parameters<AppMiddlewar
 
 function validationError(c: AppContext, error: "invalid_body" | "invalid_timezone" | "invalid_linear" | "invalid_todos"): Response {
   return c.json({ error }, 422, privateJsonHeaders);
+}
+
+function agentTodosValidationError(c: AppContext, value: unknown): Response {
+  if (agentTodoBatchExceedsLimit(value)) {
+    return c.json({
+      error: "invalid_todos",
+      message: AGENT_TODOS_TOO_LARGE_MESSAGE,
+      limitBytes: AGENT_TODOS_MAX_BYTES,
+    }, 422, privateJsonHeaders);
+  }
+  return validationError(c, "invalid_todos");
 }
 
 async function readJson(c: AppContext, maxBytes: number): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
@@ -986,7 +1004,7 @@ Agentic reminder rooms. An agent buys a room with x402; up to four phones join i
 - \`GET /nudge/.well-known/x402\`: paid routes. \`POST /nudge/rooms\` creates a 30-day room; \`POST /nudge/rooms/{id}/renew\` renews it. Both are x402 HTTP-only.
 - JSON request bodies are capped at 1 MiB.
 - Create body: \`{timezone, name?, linear?: {apiKey, teamKey?, projectId?, label?}, todos?: AgentTodo[]}\`. Linear and todos are independently optional. Invalid todos return \`422 invalid_todos\` before payment. Unpaid create returns 402 with \`PAYMENT-REQUIRED\`; use an x402 client to pay and retry. Paid responses are \`no-store\`.
-- AgentTodo: strict \`id\`/ \`title\`, optional HTTPS \`url\`, \`dueDate\` (YYYY-MM-DD), \`place\` ({lat,lng,radiusM?}), \`dependsOn\` IDs and \`done\`; max 500, unique IDs. IDs become \`agent:<id>\`.
+- AgentTodo: strict \`id\`/ \`title\`, optional HTTPS \`url\`, \`dueDate\` (YYYY-MM-DD), \`place\` ({lat,lng,radiusM?}), \`dependsOn\` IDs and \`done\`; max 500, unique IDs. Serialized lists must not exceed 524288 UTF-8 bytes. IDs become \`agent:<id>\`.
 
 ## Agent API
 

@@ -43,6 +43,29 @@ describe("stateless MCP protocol", () => {
     expect(validateToolArguments("update_room", { roomId: "A".repeat(22), linear: null })).toBeNull();
   });
 
+  it("reports oversized set_todos as an actionable invalid-params error", async () => {
+    const todos = Array.from({ length: 500 }, (_, index) => ({
+      id: `task-${index}`,
+      title: "Task",
+      url: `https://example.com/${"a".repeat(1200)}`,
+    }));
+    const response = await handleMcpRequest(request({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "set_todos",
+        arguments: { roomId: "A".repeat(22), todos },
+      },
+    }), invoke);
+    expect(await response.json()).toMatchObject({
+      error: {
+        code: -32602,
+        message: "todos exceed 524288 bytes when JSON-serialized; send fewer or shorter todos",
+      },
+    });
+  });
+
   it("accepts params metadata and implements server discovery", async () => {
     const listed = await handleMcpRequest(request({
       jsonrpc: "2.0",

@@ -49,14 +49,93 @@ const privateJsonHeaders = {
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
 };
+const serviceLinks = '</nudge/openapi.json>; rel="service-desc", </nudge/llms.txt>; rel="describedby", </nudge/.well-known/x402>; rel="payment"';
+const assetPaths = new Set([
+  `${BASE}/manifest.webmanifest`,
+  `${BASE}/icon.svg`,
+  `${BASE}/sw.js`,
+  `${BASE}/app.js`,
+]);
+const corsHeaders = "Authorization, Content-Type, Accept, PAYMENT-SIGNATURE, X-PAYMENT, Idempotency-Key, MCP-Protocol-Version, Mcp-Method, Mcp-Name";
+const corsExposedHeaders = "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Link";
+const securityHeaders = {
+  "Strict-Transport-Security": "max-age=31536000",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Permissions-Policy": "geolocation=(self), notifications=(self)",
+};
 
 app.use("*", async (c, next) => {
+  const path = c.req.path;
+  if (path !== BASE && !path.startsWith(`${BASE}/`)) {
+    await next();
+    return;
+  }
+  const matches = routesForPath(path);
+  if (c.req.method === "OPTIONS" && matches.length && !isPhonePath(path)) {
+    return c.body(null, 204, {
+      ...securityHeaders,
+      ...(shouldAddServiceLinks(path) ? { Link: serviceLinks } : {}),
+      Allow: allowMethods(matches, path),
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": allowMethods(matches, path),
+      "Access-Control-Allow-Headers": corsHeaders,
+      "Access-Control-Expose-Headers": corsExposedHeaders,
+    });
+  }
+  if (c.req.method === "HEAD" && matches.some((route) => route.method.toUpperCase() === "GET")) {
+    const response = await app.fetch(
+      new Request(c.req.url, { method: "GET", headers: c.req.raw.headers }),
+      c.env,
+    );
+    return new Response(null, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
   await next();
-  if (c.req.header("Upgrade")?.toLowerCase() === "websocket") return;
-  c.header("Referrer-Policy", "no-referrer");
-  c.header("X-Content-Type-Options", "nosniff");
-  c.header("X-Frame-Options", "DENY");
-  c.header("Permissions-Policy", "geolocation=(self), notifications=(self)");
+  const response = c.res;
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(securityHeaders)) headers.set(name, value);
+  if (!isPhonePath(path) && headers.get("Content-Type")?.toLowerCase().includes("application/json")) {
+    headers.set("Access-Control-Allow-Origin", "*");
+  }
+  if (shouldAddServiceLinks(path)) headers.set("Link", serviceLinks);
+  if (
+    response.status === 402 ||
+    (
+      c.req.method === "POST" &&
+      response.status >= 200 &&
+      response.status < 300 &&
+      (path === `${BASE}/rooms` || /^\/nudge\/rooms\/[^/]+\/renew$/u.test(path))
+    )
+  ) {
+    headers.set("Cache-Control", "no-store");
+  }
+  if (c.req.header("Upgrade")?.toLowerCase() === "websocket") {
+    for (const [name, value] of Object.entries(securityHeaders)) {
+      try {
+        response.headers.set(name, value);
+      } catch {
+        continue;
+      }
+    }
+    if (shouldAddServiceLinks(path)) {
+      try {
+        response.headers.set("Link", serviceLinks);
+      } catch {
+        return;
+      }
+    }
+    return;
+  }
+  c.res = new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 });
 
 app.get(`${BASE}`, (c) => {
@@ -118,7 +197,90 @@ app.get(`${BASE}/openapi.json`, (c) =>
   c.json(openApiDocument, 200, { "Cache-Control": "public, max-age=300" }),
 );
 
+app.post(`${BASE}/mcp`, rateLimit("agent-mcp"), (c) =>
+  handleMcpRequest(c.req.raw, (name, args) => invokeAgentTool(c, name, args)),
+);
+
+app.get(`${BASE}/tools`, (c) => c.json({ description: MCP_INSTRUCTIONS, tools: MCP_TOOLS }));
+
+app.post(`${BASE}/tools/:name`, rateLimit("agent-tools"), async (c) => {
+  const name = c.req.param("name");
+  if (!isMcpToolName(name)) return c.json({ error: "unknown_tool" }, 404);
+  const version = c.req.header("MCP-Protocol-Version");
+  if (version && !MCP_PROTOCOL_VERSIONS.some((supported) => supported === version)) {
+    return c.json({ error: "unsupported_protocol_version" }, 400);
+  }
+  if (c.req.header("Mcp-Method") && c.req.header("Mcp-Method") !== "tools/call") {
+    return c.json({ error: "invalid_mcp_method" }, 400);
+  }
+  if (c.req.header("Mcp-Name") && c.req.header("Mcp-Name") !== name) {
+    return c.json({ error: "invalid_mcp_name" }, 400);
+  }
+  const parsed = await readJson(c, 16_384);
+  if (!parsed.ok) {
+    return parsed.error === "invalid_json"
+      ? c.json({ error: "invalid_json" }, 400)
+      : c.json({ error: "invalid_params" }, 422);
+  }
+  const validation = validateToolArguments(name, parsed.value);
+  if (validation) return c.json({ error: "invalid_params", message: validation }, 422);
+  try {
+    const result = await invokeAgentTool(c, name, parsed.value as McpToolArguments);
+    return c.json(result.body, result.status as ContentfulStatusCode, {
+      ...privateJsonHeaders,
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": name,
+      ...(version ? { "MCP-Protocol-Version": version } : {}),
+    });
+  } catch {
+    return c.json({ error: "tool_failed" }, 500, {
+      ...privateJsonHeaders,
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": name,
+      ...(version ? { "MCP-Protocol-Version": version } : {}),
+    });
+  }
+});
+
 app.get(`${BASE}/.well-known/x402`, (c) => {
+  const origin = new URL(c.req.url).origin;
+  const networks = [
+    { network: c.env.EVM_NETWORK, asset: "USDC", payTo: c.env.PAY_TO_EVM },
+    { network: c.env.SVM_NETWORK, asset: "USDC", payTo: c.env.PAY_TO_SVM },
+  ];
+  return c.json(
+    {
+      x402Version: 2,
+      provider: { name: "Wetware", url: `${origin}${BASE}` },
+      resources: [
+        {
+          url: `${origin}${BASE}/rooms`,
+          method: "POST",
+          type: "http",
+          description: "Create a 30-day reminder room",
+          price: `$${c.env.ROOM_PRICE_USD}`,
+          scheme: "exact",
+          facilitator: c.env.FACILITATOR_URL,
+          networks,
+        },
+        {
+          url: `${origin}${BASE}/rooms/{id}/renew`,
+          method: "POST",
+          type: "http",
+          price: `$${c.env.ROOM_PRICE_USD}`,
+          description: "Renew a reminder room for 30 days",
+          scheme: "exact",
+          facilitator: c.env.FACILITATOR_URL,
+          networks,
+        },
+      ],
+    },
+    200,
+    { "Cache-Control": "public, max-age=300" },
+  );
+});
+
+app.get(`${BASE}/.well-known/x402.json`, (c) => {
   const origin = new URL(c.req.url).origin;
   const networks = [
     { network: c.env.EVM_NETWORK, asset: "USDC", payTo: c.env.PAY_TO_EVM },
@@ -170,7 +332,7 @@ app.post(
   async (c) => createRoom(c),
 );
 
-app.post(`${BASE}/rooms/:id/renew`, rateLimit("room-renew"), async (c, next) => {
+app.post(`${BASE}/rooms/:id/renew`, rateLimit("room-renew"), validateRenewBody, async (c, next) => {
   const id = c.req.param("id");
   if (!validRoomId(id)) return c.json({ error: "not_found" }, 404, privateJsonHeaders);
   const response = await roomFetch(c.env, id, "/status");
@@ -236,20 +398,32 @@ app.patch(`${BASE}/rooms/:id`, rateLimit("agent-update"), async (c) => {
   const auth = await authorize(c.env, c.req.param("id"), "agent", bearer(c.req.header("Authorization")));
   if (auth.response) return auth.response;
   const parsed = await readJson(c, 8_192);
-  if (!parsed.ok || !isRecord(parsed.value)) return c.json({ error: "invalid_body" }, 400, privateJsonHeaders);
+  if (!parsed.ok) {
+    return parsed.error === "invalid_json"
+      ? c.json({ error: "invalid_json" }, 400, privateJsonHeaders)
+      : validationError(c, "invalid_body");
+  }
+  if (
+    !isRecord(parsed.value) ||
+    Object.keys(parsed.value).some((key) => key !== "timezone" && key !== "linear")
+  ) {
+    return validationError(c, "invalid_body");
+  }
   const body = parsed.value;
   const update: { timezone?: string; linear?: Record<string, unknown> } = {};
   if (body.timezone !== undefined) {
-    if (!validTimezone(body.timezone)) return c.json({ error: "invalid_timezone" }, 400, privateJsonHeaders);
+    if (!validTimezone(body.timezone)) return validationError(c, "invalid_timezone");
     update.timezone = body.timezone;
   }
   if (body.linear !== undefined) {
-    if (!isRecord(body.linear)) return c.json({ error: "invalid_linear_filter" }, 400, privateJsonHeaders);
-    if (Object.keys(body.linear).length === 0) return c.json({ error: "empty_linear_update" }, 400, privateJsonHeaders);
+    if (!isRecord(body.linear) || Object.keys(body.linear).length === 0) return validationError(c, "invalid_linear");
+    if (Object.keys(body.linear).some((key) => !["apiKey", "teamKey", "projectId", "label"].includes(key))) {
+      return validationError(c, "invalid_linear");
+    }
     const linear: Record<string, unknown> = {};
     if (body.linear.apiKey !== undefined) {
       if (typeof body.linear.apiKey !== "string" || body.linear.apiKey.length < 1 || body.linear.apiKey.length > 4096) {
-        return c.json({ error: "invalid_api_key" }, 400, privateJsonHeaders);
+        return validationError(c, "invalid_linear");
       }
       if (!c.env.SESSION_SECRET || c.env.SESSION_SECRET.length < 24) {
         return c.json({ error: "room_update_unavailable" }, 503, privateJsonHeaders);
@@ -260,13 +434,13 @@ app.patch(`${BASE}/rooms/:id`, rateLimit("agent-update"), async (c) => {
       const value = body.linear[key];
       if (value === undefined) continue;
       if (value !== null && (typeof value !== "string" || value.length > 200)) {
-        return c.json({ error: `invalid_${key}` }, 400, privateJsonHeaders);
+        return validationError(c, "invalid_linear");
       }
       linear[key] = value;
     }
     update.linear = linear;
   }
-  if (Object.keys(update).length === 0) return c.json({ error: "empty_update" }, 400, privateJsonHeaders);
+  if (Object.keys(update).length === 0) return validationError(c, "invalid_body");
   const response = await roomFetch(c.env, c.req.param("id"), "/room", "PATCH", update);
   if (!response.ok) return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
   const sync = await roomFetch(c.env, c.req.param("id"), "/sync", "POST", {});
@@ -399,11 +573,80 @@ app.delete(`${BASE}/r/:id/push`, rateLimit("phone-push-delete"), async (c) => {
   return c.json(await response.json(), response.status as ContentfulStatusCode, privateJsonHeaders);
 });
 
-app.notFound((c) => c.json({ error: "not_found" }, 404));
+app.notFound((c) => {
+  const matches = routesForPath(c.req.path);
+  if (matches.length) {
+    return c.json(
+      { error: "method_not_allowed" },
+      405,
+      { Allow: allowMethods(matches, c.req.path) },
+    );
+  }
+  return c.json({ error: "not_found" }, 404);
+});
 app.onError((error, c) => {
   console.error("nudge_request_failed", { path: c.req.path, name: error.name });
   return c.json({ error: "internal_error" }, 500, privateJsonHeaders);
 });
+
+async function invokeAgentTool(
+  c: AppContext,
+  name: McpToolName,
+  args: McpToolArguments,
+): Promise<{ status: number; body: unknown }> {
+  const roomId = args.roomId;
+  if (typeof roomId !== "string") return { status: 400, body: { error: "invalid_room_id" } };
+  const roomPath = `${BASE}/rooms/${encodeURIComponent(roomId)}`;
+  let path = roomPath;
+  let method = "GET";
+  let body: Record<string, unknown> | undefined;
+  switch (name) {
+    case "get_room":
+      break;
+    case "sync_room":
+      method = "POST";
+      body = {};
+      path += "/sync";
+      break;
+    case "send_nudge":
+      method = "POST";
+      body = { text: args.text };
+      if (args.todoId !== undefined) body.todoId = args.todoId;
+      path += "/nudge";
+      break;
+    case "get_log": {
+      const limit = typeof args.limit === "number" ? args.limit : 10;
+      path += `/log?limit=${limit}`;
+      break;
+    }
+    case "update_room":
+      method = "PATCH";
+      body = {};
+      for (const [key, value] of Object.entries(args)) {
+        if (key !== "roomId") body[key] = value;
+      }
+      break;
+    case "delete_room":
+      method = "DELETE";
+      break;
+  }
+  const headers = new Headers();
+  const authorization = c.req.header("Authorization");
+  if (authorization) headers.set("Authorization", authorization);
+  if (body !== undefined) headers.set("Content-Type", "application/json");
+  const response = await app.fetch(new Request(new URL(path, c.req.url), {
+    method,
+    headers,
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  }), c.env);
+  let responseBody: unknown;
+  try {
+    responseBody = await response.json() as unknown;
+  } catch {
+    responseBody = { error: "invalid_response" };
+  }
+  return { status: response.status, body: responseBody };
+}
 
 async function createRoom(c: AppContext): Promise<Response> {
   const body = c.get("createInput");
@@ -431,22 +674,33 @@ async function createRoom(c: AppContext): Promise<Response> {
 
 async function validateCreateBody(c: AppContext, next: Parameters<AppMiddleware>[1]): ReturnType<AppMiddleware> {
   const parsed = await readJson(c, 12_288);
-  if (!parsed.ok || !isRecord(parsed.value)) return c.json({ error: "invalid_body" }, 400, privateJsonHeaders);
-  const body = parsed.value;
-  if (body.name !== undefined && (typeof body.name !== "string" || body.name.length > 80)) {
-    return c.json({ error: "invalid_name" }, 400, privateJsonHeaders);
+  if (!parsed.ok) {
+    return parsed.error === "invalid_json"
+      ? c.json({ error: "invalid_json" }, 400, privateJsonHeaders)
+      : validationError(c, "invalid_body");
   }
-  if (!validTimezone(body.timezone)) return c.json({ error: "invalid_timezone" }, 400, privateJsonHeaders);
-  if (!isRecord(body.linear)) return c.json({ error: "invalid_linear" }, 400, privateJsonHeaders);
+  if (!isRecord(parsed.value)) return validationError(c, "invalid_body");
+  const body = parsed.value;
+  if (Object.keys(body).some((key) => !["name", "timezone", "linear"].includes(key))) {
+    return validationError(c, "invalid_body");
+  }
+  if (body.name !== undefined && (typeof body.name !== "string" || body.name.length > 80)) {
+    return validationError(c, "invalid_body");
+  }
+  if (!validTimezone(body.timezone)) return validationError(c, "invalid_timezone");
+  if (!isRecord(body.linear)) return validationError(c, "invalid_linear");
   const linear = body.linear;
+  if (Object.keys(linear).some((key) => !["apiKey", "teamKey", "projectId", "label"].includes(key))) {
+    return validationError(c, "invalid_linear");
+  }
   if (typeof linear.apiKey !== "string" || linear.apiKey.length < 1 || linear.apiKey.length > 4096) {
-    return c.json({ error: "invalid_api_key" }, 400, privateJsonHeaders);
+    return validationError(c, "invalid_linear");
   }
   const optional: { teamKey?: string; projectId?: string; label?: string } = {};
   for (const key of ["teamKey", "projectId", "label"] as const) {
     const value = linear[key];
     if (value === undefined) continue;
-    if (typeof value !== "string" || value.length > 200) return c.json({ error: `invalid_${key}` }, 400, privateJsonHeaders);
+    if (typeof value !== "string" || value.length > 200) return validationError(c, "invalid_linear");
     optional[key] = value;
   }
   c.set("createInput", {
@@ -454,6 +708,23 @@ async function validateCreateBody(c: AppContext, next: Parameters<AppMiddleware>
     timezone: body.timezone,
     linear: { apiKey: linear.apiKey, ...optional },
   });
+  await next();
+}
+
+async function validateRenewBody(c: AppContext, next: Parameters<AppMiddleware>[1]): ReturnType<AppMiddleware> {
+  if (!c.req.raw.body) {
+    await next();
+    return;
+  }
+  const parsed = await readJson(c, 4_096);
+  if (!parsed.ok) {
+    return parsed.error === "invalid_json"
+      ? c.json({ error: "invalid_json" }, 400, privateJsonHeaders)
+      : validationError(c, "invalid_body");
+  }
+  if (!isRecord(parsed.value) || Object.keys(parsed.value).length > 0) {
+    return validationError(c, "invalid_body");
+  }
   await next();
 }
 
@@ -468,6 +739,10 @@ async function validateCreateConfig(c: AppContext, next: Parameters<AppMiddlewar
     return c.json({ error: "room_creation_unavailable" }, 503, privateJsonHeaders);
   }
   await next();
+}
+
+function validationError(c: AppContext, error: "invalid_body" | "invalid_timezone" | "invalid_linear"): Response {
+  return c.json({ error }, 422, privateJsonHeaders);
 }
 
 async function readJson(c: AppContext, maxBytes: number): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
@@ -531,6 +806,34 @@ function roomFetch(
       ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
     }),
   );
+}
+
+function routesForPath(path: string) {
+  return app.routes.filter((route) => route.path.startsWith(BASE) && routePathMatches(route.path, path));
+}
+
+function routePathMatches(routePath: string, path: string): boolean {
+  const routeSegments = routePath.split("/");
+  const pathSegments = path.split("/");
+  return routeSegments.length === pathSegments.length && routeSegments.every((segment, index) => {
+    const requested = pathSegments[index];
+    return segment === "*" || segment.startsWith(":") || segment === requested;
+  });
+}
+
+function allowMethods(matches: ReturnType<typeof routesForPath>, path: string): string {
+  const methods = new Set(matches.map((route) => route.method.toUpperCase()));
+  if (methods.has("GET")) methods.add("HEAD");
+  if (!isPhonePath(path)) methods.add("OPTIONS");
+  return ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"].filter((method) => methods.has(method)).join(", ");
+}
+
+function isPhonePath(path: string): boolean {
+  return path.startsWith(`${BASE}/r/`);
+}
+
+function shouldAddServiceLinks(path: string): boolean {
+  return !assetPaths.has(path) && !/^\/nudge\/r\/[^/]+$/u.test(path);
 }
 
 function validRoomId(value: string | undefined): value is string {

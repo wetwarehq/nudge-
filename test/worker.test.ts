@@ -47,14 +47,43 @@ afterEach(() => {
 describe("Nudge Worker routes", () => {
   it("serves the minimal landing, contract, phone shell, manifest and generated scripts", async () => {
     const { registration } = await addRoom();
-    const landing = await call("/nudge");
+    const landing = await call("/nudge", {
+      headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+    });
     expect(landing.status).toBe(200);
     expect(await landing.text()).toContain("A quiet reminder room");
+    expect(landing.headers.get("Vary")).toBe("Accept");
     expect(landing.headers.get("Referrer-Policy")).toBe("no-referrer");
+
+    const index = await call("/nudge", { headers: { Accept: "application/json" } });
+    expect(index.headers.get("Content-Type")).toContain("application/json");
+    expect(index.headers.get("Vary")).toBe("Accept");
+    const indexData = await index.json() as { routes: Array<{ method: string; path: string }> };
+    expect(indexData).toMatchObject({
+      name: "Nudge",
+      docs: "/nudge/llms.txt",
+      openapi: "/nudge/openapi.json",
+      x402: "/nudge/.well-known/x402",
+      mcp: "/nudge/mcp",
+    });
+    expect(indexData.routes).toContainEqual({ method: "POST", path: "/nudge/mcp", auth: "bearer for tools/call" });
+    expect(indexData.routes).toContainEqual({ method: "GET", path: "/nudge/r/{id}" });
+
+    for (const accept of [undefined, "*/*", "text/markdown", "text/plain"]) {
+      const response = await call("/nudge", accept ? { headers: { Accept: accept } } : undefined);
+      expect(response.headers.get("Content-Type")).toContain("text/markdown");
+      expect(response.headers.get("Vary")).toBe("Accept");
+      expect(await response.text()).toContain("# Nudge");
+    }
 
     const contract = await call("/nudge/llms.txt");
     expect(contract.headers.get("Content-Type")).toContain("text/markdown");
-    expect(await contract.text()).toContain("Linear");
+    const guide = await contract.text();
+    expect(guide).toContain("Linear");
+    expect(guide).toContain("WebRTC data channels carry presence only");
+    expect(guide).toContain("/nudge/openapi.json");
+    expect(guide).toContain("/nudge/mcp");
+    expect(guide.split(/\s+/u).filter(Boolean).length).toBeLessThan(1_500);
 
     const shell = await call(`/nudge/r/${registration.room.id}`);
     expect(shell.status).toBe(200);
@@ -68,13 +97,237 @@ describe("Nudge Worker routes", () => {
     expect((await call("/nudge/sw.js")).status).toBe(200);
   });
 
-  it("returns 400 for an invalid room body before x402 and 402 for a valid unpaid body", async () => {
+  it("documents every registered non-asset route with unique OpenAPI operation IDs", async () => {
+    const response = await call("/nudge/openapi.json");
+    expect(response.status).toBe(200);
+    const spec = await response.json() as {
+      openapi: string;
+      paths: Record<string, Record<string, { operationId?: string }>>;
+    };
+    expect(spec.openapi).toBe("3.1.0");
+    const excludedAssets = new Set([
+      "/nudge/manifest.webmanifest",
+      "/nudge/icon.svg",
+      "/nudge/sw.js",
+      "/nudge/app.js",
+    ]);
+    for (const route of app.routes) {
+      if (!route.path.startsWith("/nudge") || excludedAssets.has(route.path)) continue;
+      const path = route.path.replace(/:([^/]+)/gu, "{$1}");
+      const method = route.method.toLowerCase();
+      expect(spec.paths[path]?.[method], `${route.method} ${route.path}`).toBeDefined();
+    }
+    const methods = new Set(["get", "post", "put", "patch", "delete", "head", "options", "trace"]);
+    const operationIds = Object.values(spec.paths).flatMap((path) =>
+      Object.entries(path)
+        .filter(([method, operation]) => methods.has(method) && typeof operation.operationId === "string")
+        .map(([, operation]) => operation.operationId),
+    );
+    expect(new Set(operationIds).size).toBe(operationIds.length);
+  });
+
+  it("lists stateless MCP tools with strict schemas and negotiates protocol versions", async () => {
+    const listed = await call("/nudge/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2025-11-25",
+        "Mcp-Method": "tools/list",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(listed.headers.get("Content-Type")).toContain("application/json");
+    expect(listed.headers.get("MCP-Protocol-Version")).toBe("2025-11-25");
+    expect(listed.headers.get("Mcp-Method")).toBe("tools/list");
+    expect(listed.headers.get("Mcp-Session-Id")).toBeNull();
+    const tools = (await listed.json() as { result: { tools: Array<{ name: string; inputSchema: { additionalProperties: boolean; required: string[] }; annotations: Record<string, boolean> }> } }).result.tools;
+    expect(tools.map(({ name }) => name)).toEqual([
+      "get_room", "sync_room", "send_nudge", "get_log", "update_room", "delete_room",
+    ]);
+    for (const tool of tools) {
+      expect(tool.inputSchema.additionalProperties).toBe(false);
+      expect(tool.inputSchema.required).toContain("roomId");
+    }
+    expect(tools.some(({ name }) => name === "create_room" || name === "renew_room")).toBe(false);
+    expect(tools.find(({ name }) => name === "delete_room")?.annotations.destructiveHint).toBe(true);
+
+    const initialized = await call("/nudge/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+      }),
+    });
+    expect(initialized.headers.get("MCP-Protocol-Version")).toBe("2025-06-18");
+    expect((await initialized.json() as { result: { instructions: string } }).result.instructions).toContain("HTTP-only x402");
+  });
+
+  it("calls MCP tools through agent handlers with bearer auth and JSON-RPC errors", async () => {
+    const { registration } = await addRoom();
+    const headers = { "Content-Type": "application/json", "Mcp-Method": "tools/call", "Mcp-Name": "get_room" };
+    const request = {
+      jsonrpc: "2.0",
+      id: "call-1",
+      method: "tools/call",
+      params: { name: "get_room", arguments: { roomId: registration.room.id } },
+    };
+    const unauthorized = await call("/nudge/mcp", { method: "POST", headers, body: JSON.stringify(request) });
+    expect(unauthorized.headers.get("Mcp-Method")).toBe("tools/call");
+    expect(unauthorized.headers.get("Mcp-Name")).toBe("get_room");
+    expect((await unauthorized.json() as { error: { code: number } }).error.code).toBe(-32001);
+
+    const success = await call("/nudge/mcp", {
+      method: "POST",
+      headers: { ...headers, Authorization: `Bearer ${registration.agentKey}` },
+      body: JSON.stringify(request),
+    });
+    const result = await success.json() as { result: { structuredContent: { room: { id: string } } } };
+    expect(result.result.structuredContent.room.id).toBe(registration.room.id);
+
+    const unknown = await call("/nudge/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "missing_tool", arguments: {} },
+      }),
+    });
+    expect((await unknown.json() as { error: { code: number; message: string } }).error).toMatchObject({
+      code: -32602,
+      message: expect.stringContaining("Unknown tool"),
+    });
+    const invalid = await call("/nudge/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 4, method: "tools/call",
+        params: { name: "get_room", arguments: { roomId: registration.room.id, extra: true } },
+      }),
+    });
+    expect((await invalid.json() as { error: { code: number } }).error.code).toBe(-32602);
+  });
+
+  it("provides the HTTP tools bridge and rejects GET on MCP and individual tools", async () => {
+    const { registration } = await addRoom();
+    const listed = await call("/nudge/tools");
+    expect((await listed.json() as { tools: unknown[] }).tools).toHaveLength(6);
+
+    const called = await call("/nudge/tools/get_room", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${registration.agentKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId: registration.room.id }),
+    });
+    expect(called.headers.get("Mcp-Method")).toBe("tools/call");
+    expect(called.headers.get("Mcp-Name")).toBe("get_room");
+    expect((await called.json() as { room: { id: string } }).room.id).toBe(registration.room.id);
+
+    for (const path of ["/nudge/mcp", "/nudge/tools/get_room"]) {
+      const response = await call(path, { method: "GET" });
+      expect(response.status).toBe(405);
+      expect(response.headers.get("Allow")).toContain("POST");
+    }
+    const head = await call("/nudge/mcp", { method: "HEAD" });
+    expect(head.status).toBe(405);
+    expect(head.headers.get("Allow")).toContain("POST");
+  });
+
+  it("answers discovery HEAD requests without a body and preserves GET headers", async () => {
+    const routes = [
+      ["/nudge", { Accept: "text/html" }],
+      ["/nudge/llms.txt", {}],
+      ["/nudge/openapi.json", {}],
+      ["/nudge/.well-known/x402", {}],
+    ] as const;
+    for (const [path, headers] of routes) {
+      const get = await call(path, { headers });
+      const head = await call(path, { method: "HEAD", headers });
+      expect(head.status).toBe(200);
+      expect(await head.text()).toBe("");
+      get.headers.forEach((value, name) => {
+        expect(head.headers.get(name)).toBe(value);
+      });
+    }
+  });
+
+  it("aliases x402 discovery and returns JSON 404 for unknown well-known paths", async () => {
+    const canonical = await call("/nudge/.well-known/x402");
+    const alias = await call("/nudge/.well-known/x402.json");
+    expect(await alias.json()).toEqual(await canonical.json());
+    const unknown = await call("/nudge/.well-known/unknown");
+    expect(unknown.status).toBe(404);
+    expect(unknown.headers.get("Content-Type")).toContain("application/json");
+    expect(await unknown.json()).toEqual({ error: "not_found" });
+  });
+
+  it("applies route-aware CORS, method, Link and security headers without phone CORS", async () => {
+    const options = await call("/nudge/rooms", {
+      method: "OPTIONS",
+      headers: { "Access-Control-Request-Method": "POST" },
+    });
+    expect(options.status).toBe(204);
+    expect(options.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(options.headers.get("Access-Control-Allow-Methods")).toBe("POST, OPTIONS");
+    expect(options.headers.get("Access-Control-Allow-Headers")).toBe(
+      "Authorization, Content-Type, Accept, PAYMENT-SIGNATURE, X-PAYMENT, Idempotency-Key, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
+    );
+    expect(options.headers.get("Access-Control-Expose-Headers")).toBe(
+      "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Link",
+    );
+    const mcpOptions = await call("/nudge/mcp", { method: "OPTIONS" });
+    expect(mcpOptions.status).toBe(204);
+    expect(mcpOptions.headers.get("Access-Control-Allow-Methods")).toBe("POST, OPTIONS");
+
+    const wrongMethod = await call("/nudge/rooms", { method: "GET" });
+    expect(wrongMethod.status).toBe(405);
+    expect(wrongMethod.headers.get("Allow")).toBe("POST, OPTIONS");
+    expect(await wrongMethod.json()).toEqual({ error: "method_not_allowed" });
+    expect(wrongMethod.headers.get("Access-Control-Allow-Origin")).toBe("*");
+
+    const room = await addRoom();
+    const agent = await call(`/nudge/rooms/${room.registration.room.id}`);
+    expect(agent.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(agent.headers.get("Link")).toBe(
+      '</nudge/openapi.json>; rel="service-desc", </nudge/llms.txt>; rel="describedby", </nudge/.well-known/x402>; rel="payment"',
+    );
+    expect(agent.headers.get("Strict-Transport-Security")).toBe("max-age=31536000");
+    expect(agent.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(agent.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+    const phoneApi = await call(`/nudge/r/${room.registration.room.id}/ice?k=${room.registration.joinToken}`);
+    expect(phoneApi.headers.get("Access-Control-Allow-Origin")).toBeNull();
+    const phoneShell = await call(`/nudge/r/${room.registration.room.id}`);
+    expect(phoneShell.headers.get("Access-Control-Allow-Origin")).toBeNull();
+    expect(phoneShell.headers.get("Link")).toBeNull();
+    expect(phoneShell.headers.get("Strict-Transport-Security")).toBe("max-age=31536000");
+    const asset = await call("/nudge/app.js");
+    expect(asset.headers.get("Link")).toBeNull();
+  });
+
+  it("returns closed 422 validation errors before x402 and no-stores payment responses", async () => {
     const invalid = await call("/nudge/rooms", json({
       name: "No charge",
       timezone: "Not/A_Timezone",
       linear: { apiKey: "lin_fake" },
     }));
-    expect(invalid.status).toBe(400);
+    expect(invalid.status).toBe(422);
+    expect(await invalid.json()).toEqual({ error: "invalid_timezone" });
+
+    const malformed = await call("/nudge/rooms", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{",
+    });
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({ error: "invalid_json" });
+
+    const invalidLinear = await call("/nudge/rooms", json({
+      timezone: "UTC",
+      linear: { apiKey: "", unexpected: true },
+    }));
+    expect(invalidLinear.status).toBe(422);
+    expect(await invalidLinear.json()).toEqual({ error: "invalid_linear" });
 
     const unpaid = await call("/nudge/rooms", json({
       name: "Test",
@@ -82,6 +335,7 @@ describe("Nudge Worker routes", () => {
       linear: { apiKey: "lin_fake" },
     }));
     expect(unpaid.status).toBe(402);
+    expect(unpaid.headers.get("Cache-Control")).toBe("no-store");
     const paymentRequiredHeader = unpaid.headers.get("payment-required");
     expect(paymentRequiredHeader).toBeTruthy();
     const paymentRequired = JSON.parse(atob(paymentRequiredHeader ?? "")) as {
@@ -124,8 +378,19 @@ describe("Nudge Worker routes", () => {
 
   it("accepts public renewal without agent auth while unpaid renewal remains 402", async () => {
     const { registration, stub } = await addRoom(Date.now() - 31 * 86_400_000);
+    const invalidBody = await call(`/nudge/rooms/${registration.room.id}/renew`, json({ days: 30 }));
+    expect(invalidBody.status).toBe(422);
+    expect(await invalidBody.json()).toEqual({ error: "invalid_body" });
+    const malformed = await call(`/nudge/rooms/${registration.room.id}/renew`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{",
+    });
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({ error: "invalid_json" });
     const response = await call(`/nudge/rooms/${registration.room.id}/renew`, { method: "POST" });
     expect(response.status).toBe(402);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
     const renewed = await stub.fetch(new Request("https://room/renew", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -133,6 +398,34 @@ describe("Nudge Worker routes", () => {
     }));
     expect(renewed.status).toBe(200);
     expect((await renewed.json() as { expiresAt: number }).expiresAt).toBeGreaterThan(Date.now());
+  });
+
+  it("rejects invalid PATCH bodies before changing room settings", async () => {
+    const { registration } = await addRoom();
+    const path = `/nudge/rooms/${registration.room.id}`;
+    const headers = { Authorization: `Bearer ${registration.agentKey}`, "Content-Type": "application/json" };
+    const invalidTimezone = await call(path, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ timezone: "Not/A_Timezone" }),
+    });
+    expect(invalidTimezone.status).toBe(422);
+    expect(await invalidTimezone.json()).toEqual({ error: "invalid_timezone" });
+
+    const unknownField = await call(path, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ timezone: "UTC", unexpected: true }),
+    });
+    expect(unknownField.status).toBe(422);
+    expect(await unknownField.json()).toEqual({ error: "invalid_body" });
+
+    const malformed = await call(path, { method: "PATCH", headers, body: "{" });
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({ error: "invalid_json" });
+
+    const status = await call(path, { headers: { Authorization: headers.Authorization } });
+    expect((await status.json() as { room: { timezone: string } }).room.timezone).toBe("UTC");
   });
 
   it("limits a room to four phone registrations", async () => {

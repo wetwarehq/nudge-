@@ -27,27 +27,42 @@ export function buildDag(input: Todo[]): Dag {
     });
   }
 
-  const visiting = new Set<string>();
-  const visited = new Set<string>();
+  const indices = new Map<string, number>();
+  const lowLinks = new Map<string, number>();
   const stack: string[] = [];
+  const onStack = new Set<string>();
   const cyclic = new Set<string>();
-  const visit = (id: string): void => {
-    if (visited.has(id)) return;
-    if (visiting.has(id)) {
-      const start = stack.indexOf(id);
-      for (const member of stack.slice(start)) cyclic.add(member);
-      return;
-    }
-    visiting.add(id);
+  let nextIndex = 0;
+  const connect = (id: string): void => {
+    indices.set(id, nextIndex);
+    lowLinks.set(id, nextIndex);
+    nextIndex += 1;
     stack.push(id);
+    onStack.add(id);
     for (const dependency of byId.get(id)?.dependsOn ?? []) {
-      if (byId.has(dependency)) visit(dependency);
+      if (!byId.has(dependency)) continue;
+      if (!indices.has(dependency)) {
+        connect(dependency);
+        lowLinks.set(id, Math.min(lowLinks.get(id)!, lowLinks.get(dependency)!));
+      } else if (onStack.has(dependency)) {
+        lowLinks.set(id, Math.min(lowLinks.get(id)!, indices.get(dependency)!));
+      }
     }
-    stack.pop();
-    visiting.delete(id);
-    visited.add(id);
+    if (lowLinks.get(id) !== indices.get(id)) return;
+    const component: string[] = [];
+    let member: string;
+    do {
+      member = stack.pop()!;
+      onStack.delete(member);
+      component.push(member);
+    } while (member !== id);
+    if (component.length > 1 || byId.get(id)?.dependsOn.includes(id)) {
+      for (const componentId of component) cyclic.add(componentId);
+    }
   };
-  for (const id of byId.keys()) visit(id);
+  for (const id of byId.keys()) {
+    if (!indices.has(id)) connect(id);
+  }
 
   if (cyclic.size > 0) {
     for (const id of cyclic) {

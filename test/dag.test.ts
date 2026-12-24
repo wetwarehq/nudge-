@@ -25,6 +25,25 @@ describe("todo DAG", () => {
     expect(readySet(result.todos)).toEqual([]);
   });
 
+  it("marks every node in overlapping cycles even with a completed dependency", () => {
+    const result = buildDag([
+      todo("a", ["b", "done"]),
+      todo("b", ["a", "c"]),
+      todo("c", ["b"]),
+      todo("done", [], true),
+    ]);
+    expect(result.warnings).toContain("dependency_cycle:a,b,c");
+    expect(result.todos.filter((item) => item.blocked).map((item) => item.id).sort()).toEqual(["a", "b", "c"]);
+    expect(readySet(result.todos)).toEqual([]);
+  });
+
+  it("marks self-dependent todos as cyclic", () => {
+    const result = buildDag([todo("self", ["self"])]);
+    expect(result.warnings).toContain("dependency_cycle:self");
+    expect(result.todos[0]?.blocked).toBe(true);
+    expect(readySet(result.todos)).toEqual([]);
+  });
+
   it("returns only open todos whose dependencies are done or absent from the open set", () => {
     const todos = [todo("done", [], true), todo("ready", ["done"]), todo("waiting", ["ready"])];
     expect(readySet(todos).map((item) => item.id)).toEqual(["ready"]);

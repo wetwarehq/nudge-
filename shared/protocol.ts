@@ -1,13 +1,20 @@
+export type IceCandidate = {
+  candidate: string;
+  sdpMid: string | null;
+  sdpMLineIndex: number | null;
+  usernameFragment?: string | null;
+};
+
 export type PhoneMessage =
   | { type: "hello"; phoneId: string }
   | { type: "env"; lat: number; lng: number; accuracy: number; ts: number; tz: string }
-  | { type: "signal"; to: string; sdp?: string; candidate?: string };
+  | { type: "signal"; to: string; sdp?: string; candidate?: IceCandidate };
 
 export type ServerMessage =
   | { type: "welcome"; phoneId: string; peers: string[]; iceServers: RTCIceServer[] }
   | { type: "peer-joined"; phoneId: string }
   | { type: "peer-left"; phoneId: string }
-  | { type: "signal"; from: string; sdp?: string; candidate?: string }
+  | { type: "signal"; from: string; sdp?: string; candidate?: IceCandidate }
   | { type: "nudge"; roomId: string; id: string; todoId?: string; text: string; url?: string; ts: number }
   | { type: "todos"; ready: Array<{ id: string; identifier: string; title: string; url: string }> };
 
@@ -55,19 +62,20 @@ export function parsePhoneMessage(raw: string): PhoneMessage | null {
     return null;
   }
   if (value.type === "signal") {
+    const candidate = validIceCandidate(value.candidate) ? value.candidate : undefined;
     if (
       hasOnlyKeys(value, ["type", "to", "sdp", "candidate"]) &&
       typeof value.to === "string" &&
       validId(value.to) &&
-      (typeof value.sdp === "string" || typeof value.candidate === "string") &&
       (value.sdp === undefined || (typeof value.sdp === "string" && value.sdp.length <= 12_000)) &&
-      (value.candidate === undefined || (typeof value.candidate === "string" && value.candidate.length <= 4_000))
+      (value.candidate === undefined || candidate !== undefined) &&
+      (typeof value.sdp === "string" || candidate !== undefined)
     ) {
       return {
         type: "signal",
         to: value.to,
         ...(typeof value.sdp === "string" ? { sdp: value.sdp } : {}),
-        ...(typeof value.candidate === "string" ? { candidate: value.candidate } : {}),
+        ...(candidate ? { candidate } : {}),
       };
     }
   }
@@ -84,6 +92,18 @@ function finite(value: unknown): value is number {
 
 function validId(value: string): boolean {
   return /^[\w-]{1,100}$/.test(value);
+}
+
+function validIceCandidate(value: unknown): value is IceCandidate {
+  return isRecord(value) &&
+    hasOnlyKeys(value, ["candidate", "sdpMid", "sdpMLineIndex", "usernameFragment"]) &&
+    typeof value.candidate === "string" &&
+    value.candidate.length <= 2_048 &&
+    (value.sdpMid === null || (typeof value.sdpMid === "string" && value.sdpMid.length <= 64)) &&
+    (value.sdpMLineIndex === null || (typeof value.sdpMLineIndex === "number" && Number.isInteger(value.sdpMLineIndex))) &&
+    (value.usernameFragment === undefined ||
+      value.usernameFragment === null ||
+      (typeof value.usernameFragment === "string" && value.usernameFragment.length <= 256));
 }
 
 function hasOnlyKeys(value: Record<string, unknown>, allowed: string[]): boolean {

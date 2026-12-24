@@ -133,10 +133,18 @@ describe("room Durable Object", () => {
     await waitForMessage(secondMessages, hasType("welcome"));
     await waitForMessage(firstMessages, hasType("peer-joined"));
 
-    first.send(JSON.stringify({ type: "signal", to: "phone-two", candidate: "candidate:test" }));
+    const candidate = { candidate: "candidate:test", sdpMid: "0", sdpMLineIndex: 0, usernameFragment: "test" };
+    first.send(JSON.stringify({ type: "signal", to: "phone-two", candidate }));
     await waitForMessage(
       secondMessages,
-      hasType("signal", (message) => message.from === "phone-one" && message.candidate === "candidate:test"),
+      hasType("signal", (message) => {
+        const relayed = message.candidate as typeof candidate | undefined;
+        return message.from === "phone-one" &&
+          relayed?.candidate === candidate.candidate &&
+          relayed.sdpMid === candidate.sdpMid &&
+          relayed.sdpMLineIndex === candidate.sdpMLineIndex &&
+          relayed.usernameFragment === candidate.usernameFragment;
+      }),
     );
 
     const heartbeat = {

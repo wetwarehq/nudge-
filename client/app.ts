@@ -5,7 +5,7 @@ type Message =
   | { type: "welcome"; phoneId: string; peers: string[]; iceServers: RTCIceServer[] }
   | { type: "peer-joined"; phoneId: string }
   | { type: "peer-left"; phoneId: string }
-  | { type: "signal"; from: string; sdp?: string; candidate?: string }
+  | { type: "signal"; from: string; sdp?: string; candidate?: RTCIceCandidateInit }
   | { type: "nudge"; roomId: string; id: string; todoId?: string; text: string; url?: string; ts: number }
   | { type: "todos"; ready: Array<{ id: string; identifier: string; title: string; url: string }> };
 

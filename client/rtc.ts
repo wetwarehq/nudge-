@@ -1,4 +1,4 @@
-type Signal = { type: "signal"; to: string; sdp?: string; candidate?: string };
+type Signal = { type: "signal"; to: string; sdp?: string; candidate?: RTCIceCandidateInit };
 type Peer = {
   connection: RTCPeerConnection;
   channel?: RTCDataChannel;
@@ -38,7 +38,7 @@ export class RTCMesh {
       this.attachDataChannel(event.channel);
     };
     connection.onicecandidate = (event) => {
-      if (event.candidate) this.sendSignal({ type: "signal", to: phoneId, candidate: event.candidate.toJSON().candidate });
+      if (event.candidate) this.sendSignal({ type: "signal", to: phoneId, candidate: event.candidate.toJSON() });
     };
     connection.onnegotiationneeded = async () => {
       try {
@@ -59,7 +59,7 @@ export class RTCMesh {
     };
   }
 
-  async receive(phoneId: string, signal: { sdp?: string; candidate?: string }): Promise<void> {
+  async receive(phoneId: string, signal: { sdp?: string; candidate?: RTCIceCandidateInit }): Promise<void> {
     this.add(phoneId);
     const peer = this.peers.get(phoneId);
     if (!peer) return;
@@ -91,7 +91,7 @@ export class RTCMesh {
           }
         }
       } else if (signal.candidate && !peer.ignoreOffer) {
-        await connection.addIceCandidate({ candidate: signal.candidate });
+        await connection.addIceCandidate(signal.candidate);
       }
     } catch {
       peer.settingRemoteAnswer = false;

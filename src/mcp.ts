@@ -241,7 +241,15 @@ export async function handleMcpRequest(request: Request, invoke: ToolInvocation)
     return jsonResponse(rpcError(rpcId, -32602, "Mcp-Name is only valid for tools/call."), 200, requestedVersion ?? fallbackVersion, method);
   }
   if (requestedVersion && !isProtocolVersion(requestedVersion)) {
-    return jsonResponse(rpcError(rpcId, -32602, "MCP-Protocol-Version is unsupported; use a supported Nudge protocol version."), 200, requestedVersion, method);
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id: rpcId,
+      error: {
+        code: -32022,
+        message: "Unsupported protocol version",
+        data: { supported: MCP_PROTOCOL_VERSIONS, requested: requestedVersion },
+      },
+    }, 200, fallbackVersion, method);
   }
 
   let protocolVersion = requestedVersion ?? fallbackVersion;
@@ -249,12 +257,12 @@ export async function handleMcpRequest(request: Request, invoke: ToolInvocation)
     const requestedInitializeVersion = params.protocolVersion;
     if (requestedInitializeVersion !== undefined) {
       if (!isProtocolVersion(requestedInitializeVersion)) {
-        return jsonResponse(rpcError(rpcId, -32602, "initialize.params.protocolVersion is unsupported."), 200, protocolVersion, method);
-      }
-      if (requestedVersion && requestedVersion !== requestedInitializeVersion) {
+        protocolVersion = fallbackVersion;
+      } else if (requestedVersion && requestedVersion !== requestedInitializeVersion) {
         return jsonResponse(rpcError(rpcId, -32602, "MCP-Protocol-Version must match initialize.params.protocolVersion."), 200, protocolVersion, method);
+      } else {
+        protocolVersion = requestedInitializeVersion;
       }
-      protocolVersion = requestedInitializeVersion;
     }
   }
 

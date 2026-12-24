@@ -31,7 +31,12 @@ const joinTokenParameter = {
 const bearerSecurity = [{ BearerAuth: [] }];
 const phoneSecurity = [{ PhoneJoinToken: [] }];
 
-const toolCallOperation = (operationId: string, summary: string, schemaName: string) => ({
+const toolCallOperation = (
+  operationId: string,
+  summary: string,
+  schemaName: string,
+  successStatus: "200" | "201" = "200",
+) => ({
   operationId,
   summary,
   security: bearerSecurity,
@@ -44,7 +49,10 @@ const toolCallOperation = (operationId: string, summary: string, schemaName: str
     },
   },
   responses: {
-    "200": { description: "Tool result", content: { "application/json": { schema: jsonObject } } },
+    [successStatus]: {
+      description: successStatus === "201" ? "Nudge sent" : "Tool result",
+      content: { "application/json": { schema: jsonObject } },
+    },
     "401": errorResponse,
     "404": errorResponse,
     "422": errorResponse,
@@ -140,7 +148,7 @@ export const openApiDocument = {
       post: toolCallOperation("callNudgeSetTodos", "Replace agent todos", "McpSetTodosArguments"),
     },
     "/nudge/tools/send_nudge": {
-      post: toolCallOperation("callNudgeSendNudge", "Send a room nudge", "McpSendNudgeArguments"),
+      post: toolCallOperation("callNudgeSendNudge", "Send a room nudge", "McpSendNudgeArguments", "201"),
     },
     "/nudge/tools/get_log": {
       post: toolCallOperation("callNudgeGetLog", "Get the nudge log", "McpGetLogArguments"),
@@ -182,6 +190,7 @@ export const openApiDocument = {
         },
         responses: {
           "200": { description: "Tool result", content: { "application/json": { schema: jsonObject } } },
+          "201": { description: "Nudge sent", content: { "application/json": { schema: jsonObject } } },
           "401": errorResponse,
           "404": errorResponse,
           "422": errorResponse,

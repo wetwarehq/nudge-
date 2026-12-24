@@ -159,6 +159,7 @@ describe("Nudge Worker routes", () => {
       openapi: string;
       paths: Record<string, Record<string, {
         operationId?: string;
+        responses?: Record<string, unknown>;
         requestBody?: { content?: Record<string, { schema?: SchemaNode }> };
       }>>;
       components: {
@@ -212,6 +213,11 @@ describe("Nudge Worker routes", () => {
     expect(sendNudgePath?.operationId).toBe("callNudgeSendNudge");
     expect(sendNudgeRequest?.$ref).toBe("#/components/schemas/McpSendNudgeArguments");
     expect(spec.components.schemas.McpSendNudgeArguments?.required).toEqual(["roomId", "text"]);
+    expect(sendNudgePath?.responses).toHaveProperty("201");
+    expect(sendNudgePath?.responses).not.toHaveProperty("200");
+    expect(spec.paths["/nudge/tools/{name}"]?.post?.responses).toHaveProperty("200");
+    expect(spec.paths["/nudge/tools/{name}"]?.post?.responses).toHaveProperty("201");
+    expect(spec.paths["/nudge/rooms/{id}/nudge"]?.post?.responses).toHaveProperty("201");
   });
 
   it("lists stateless MCP tools with strict schemas and negotiates protocol versions", async () => {

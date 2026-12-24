@@ -6,7 +6,7 @@ type Message =
   | { type: "peer-joined"; phoneId: string }
   | { type: "peer-left"; phoneId: string }
   | { type: "signal"; from: string; sdp?: string; candidate?: string }
-  | { type: "nudge"; id: string; todoId?: string; text: string; url?: string; ts: number }
+  | { type: "nudge"; roomId: string; id: string; todoId?: string; text: string; url?: string; ts: number }
   | { type: "todos"; ready: Array<{ id: string; identifier: string; title: string; url: string }> };
 
 const root = document.querySelector<HTMLElement>("#app");
@@ -46,6 +46,7 @@ if (root) {
     connectionLabel.classList.toggle("connected", connected);
   };
   const saveNudge = (nudge: Extract<Message, { type: "nudge" }>, relay = true): void => {
+    if (nudge.roomId !== roomId) return;
     if (seen.has(nudge.id)) return;
     seen.add(nudge.id);
     const items = JSON.parse(localStorage.getItem(feedKey) ?? "[]") as Array<{ id: string; text: string; url?: string; ts: number }>;
@@ -253,7 +254,13 @@ if (root) {
     socket?.close();
   });
   navigator.serviceWorker?.addEventListener("message", (event: MessageEvent) => {
-    if (event.data?.type === "push") saveNudge(event.data.nudge as Extract<Message, { type: "nudge" }>, false);
+    if (
+      event.data?.type === "push" &&
+      event.data.roomId === roomId &&
+      event.data.nudge?.roomId === roomId
+    ) {
+      saveNudge(event.data.nudge as Extract<Message, { type: "nudge" }>, false);
+    }
   });
 }
 

@@ -36,18 +36,20 @@ serviceWorker.addEventListener("fetch", (event: FetchEvent) => {
 });
 
 serviceWorker.addEventListener("push", (event: PushEvent) => {
-  let value: { title?: string; body?: string; url?: string } = {};
+  let value: { title?: string; body?: string; url?: string; roomId?: string; id?: string; todoId?: string; ts?: number } = {};
   try {
     value = event.data?.json() as typeof value ?? {};
   } catch {
     value = { body: event.data?.text() };
   }
   const nudge = {
-    id: crypto.randomUUID(),
     type: "nudge",
+    roomId: value.roomId ?? "",
+    id: value.id ?? crypto.randomUUID(),
+    ...(value.todoId ? { todoId: value.todoId } : {}),
     text: value.body ?? "You have a new reminder.",
     url: value.url,
-    ts: Date.now(),
+    ts: value.ts ?? Date.now(),
   };
   event.waitUntil(
     Promise.all([
@@ -55,25 +57,29 @@ serviceWorker.addEventListener("push", (event: PushEvent) => {
         body: nudge.text,
         icon: "/nudge/icon.svg",
         badge: "/nudge/icon.svg",
-        data: { url: nudge.url ?? "/nudge" },
+        data: { url: nudge.url ?? "/nudge", roomId: nudge.roomId },
         tag: nudge.id,
       }),
       serviceWorker.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
-        for (const client of clients) client.postMessage({ type: "push", nudge });
+        for (const client of clients) client.postMessage({ type: "push", roomId: nudge.roomId, nudge });
       }),
     ]),
   );
 });
 
 serviceWorker.addEventListener("message", (event: ExtendableMessageEvent) => {
-  if (event.data?.type !== "show" || !event.data.nudge) return;
-  const nudge = event.data.nudge as { id: string; text: string; url?: string };
+  if (
+    event.data?.type !== "show" ||
+    !event.data.nudge ||
+    typeof event.data.nudge.roomId !== "string"
+  ) return;
+  const nudge = event.data.nudge as { id: string; roomId: string; text: string; url?: string };
   event.waitUntil(
     serviceWorker.registration.showNotification("nudge", {
       body: nudge.text,
       icon: "/nudge/icon.svg",
       badge: "/nudge/icon.svg",
-      data: { url: nudge.url ?? "/nudge" },
+      data: { url: nudge.url ?? "/nudge", roomId: nudge.roomId },
       tag: nudge.id,
     }),
   );

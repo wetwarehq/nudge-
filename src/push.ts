@@ -126,7 +126,7 @@ async function vapidToken(
 
 export async function sendWebPush(
   subscription: PushSubscription,
-  payload: { title: string; body: string; url: string },
+  payload: { title: string; body: string; url: string; roomId: string; id: string; todoId?: string; ts: number },
   env: Pick<Env, "VAPID_PRIVATE_KEY" | "VAPID_PUBLIC_KEY" | "VAPID_SUBJECT">,
   fetcher: typeof fetch = fetch,
 ): Promise<number> {

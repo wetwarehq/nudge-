@@ -442,7 +442,7 @@ export class NudgeRoom extends DurableObject<Env> {
     this.save(state);
     const openSockets = this.openSockets().filter((socket) => this.phoneIdFor(socket) !== null);
     if (openSockets.length > 0) {
-      this.broadcast({ type: "nudge", ...nudge });
+      this.broadcast({ type: "nudge", roomId: state.room.id, ...nudge });
       return;
     }
     const entries = Object.entries(state.push);
@@ -450,7 +450,15 @@ export class NudgeRoom extends DurableObject<Env> {
       try {
         const status = await sendWebPush(
           subscription,
-          { title: "nudge", body: nudge.text, url: nudge.url ?? `/nudge/r/${state.room.id}` },
+          {
+            title: "nudge",
+            body: nudge.text,
+            url: nudge.url ?? `/nudge/r/${state.room.id}`,
+            roomId: state.room.id,
+            id: nudge.id,
+            ...(nudge.todoId ? { todoId: nudge.todoId } : {}),
+            ts: nudge.ts,
+          },
           this.env,
         );
         if (status === 404 || status === 410) {

@@ -37,7 +37,7 @@ if (root) {
   const seen = new Set<string>();
   let socket: WebSocket | null = null;
   let mesh: RTCMesh | null = null;
-  let heartbeatStop: (() => void) | null = null;
+  let heartbeat: ReturnType<typeof startHeartbeat> | null = null;
   let retry = 0;
   let stopped = false;
 
@@ -142,6 +142,7 @@ if (root) {
             if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(signal));
           }, onPeerData);
           for (const peerId of incoming.peers) mesh.add(peerId);
+          heartbeat?.flush();
         } else if (incoming.type === "peer-joined") {
           mesh?.add(incoming.phoneId);
         } else if (incoming.type === "peer-left") {
@@ -166,9 +167,14 @@ if (root) {
       if (!stopped) window.setTimeout(() => void connect(), Math.min(30_000, 1_000 * 2 ** retry++));
     }
   };
-  const sendHeartbeat = (heartbeat: Heartbeat): void => {
-    if (document.visibilityState !== "visible") return;
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(heartbeat));
+  const sendHeartbeat = (heartbeat: Heartbeat): boolean => {
+    if (document.visibilityState !== "visible" || socket?.readyState !== WebSocket.OPEN) return false;
+    try {
+      socket.send(JSON.stringify(heartbeat));
+      return true;
+    } catch {
+      return false;
+    }
   };
   const subscribePush = async (): Promise<void> => {
     if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window) || Notification.permission !== "granted") return;
@@ -222,8 +228,8 @@ if (root) {
         message.textContent = "Room connected. Location is checked only while this page is visible.";
       }
       try {
-        heartbeatStop?.();
-        heartbeatStop = startHeartbeat(sendHeartbeat, (error) => {
+        heartbeat?.stop();
+        heartbeat = startHeartbeat(sendHeartbeat, (error) => {
           if (error.code === error.PERMISSION_DENIED) {
             message.textContent = "Location is denied. Time-based reminders will still arrive.";
           } else {
@@ -244,7 +250,7 @@ if (root) {
   });
   window.addEventListener("pagehide", () => {
     stopped = true;
-    heartbeatStop?.();
+    heartbeat?.stop();
     mesh?.close();
     socket?.close();
   });

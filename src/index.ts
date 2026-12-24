@@ -872,8 +872,9 @@ function indexRepresentation(accept: string | undefined): "html" | "json" | "mar
   };
   const htmlQuality = quality("text/html");
   const jsonQuality = quality("application/json");
-  if (htmlQuality > 0 && htmlQuality >= jsonQuality) return "html";
-  if (jsonQuality > 0) return "json";
+  const markdownQuality = Math.max(quality("text/markdown"), quality("text/plain"));
+  if (htmlQuality > 0 && htmlQuality >= Math.max(jsonQuality, markdownQuality)) return "html";
+  if (jsonQuality > markdownQuality) return "json";
   return "markdown";
 }
 

@@ -75,6 +75,14 @@ describe("Nudge Worker routes", () => {
       expect(response.headers.get("Vary")).toBe("Accept");
       expect(await response.text()).toContain("# Nudge");
     }
+    const markdownPreferred = await call("/nudge", {
+      headers: { Accept: "text/markdown, application/json;q=0.5" },
+    });
+    expect(markdownPreferred.headers.get("Content-Type")).toContain("text/markdown");
+    const jsonPreferred = await call("/nudge", {
+      headers: { Accept: "text/markdown;q=0.5, application/json;q=0.8" },
+    });
+    expect(jsonPreferred.headers.get("Content-Type")).toContain("application/json");
 
     const contract = await call("/nudge/llms.txt");
     expect(contract.headers.get("Content-Type")).toContain("text/markdown");
